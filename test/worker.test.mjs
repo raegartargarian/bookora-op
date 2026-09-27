@@ -466,3 +466,112 @@ test('gpt-4.1-mini is refused by a gpt-5*,gpt-4.1 allowlist (worker and netlify)
     stub.restore();
   }
 });
+
+// --- «ثبت اطلاعات از روی عکس»: vision reads with delete-after-read ------------
+//
+// The photo import sends a photographed page as `input_image` data URLs in a
+// background Responses call on `gpt-5-mini`, keeps the body under 1.9 MB (the
+// relay's default cap is 2 MiB), and deletes the stored response after reading
+// it. None of that needs a relay change; these pin that it does not.
+
+/** A Responses body carrying data-URL images, padded to exactly `bytes`. */
+function visionBody(bytes) {
+  const shell = {
+    model: 'gpt-5-mini',
+    instructions: 'transcribe',
+    background: true,
+    store: true,
+    input: [
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'A clinic patient list.' },
+          { type: 'input_image', image_url: 'data:image/jpeg;base64,', detail: 'low' },
+          { type: 'input_image', image_url: 'data:image/jpeg;base64,', detail: 'high' },
+        ],
+      },
+    ],
+  };
+  const empty = JSON.stringify(shell).length;
+  const pad = Math.max(0, bytes - empty);
+  shell.input[0].content[1].image_url += 'A'.repeat(Math.floor(pad / 2));
+  shell.input[0].content[2].image_url += 'A'.repeat(pad - Math.floor(pad / 2));
+  const text = JSON.stringify(shell);
+  assert.equal(text.length, bytes);
+  return text;
+}
+
+function rawPost(path, text) {
+  return new Request(`https://ai.bookora.net${path}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: KEY,
+      'x-proxy-secret': SECRET,
+      'content-length': String(text.length),
+    },
+    body: text,
+  });
+}
+
+for (const [name, handle, prefix] of [
+  ['worker', handleRequest, ''],
+  ['netlify', netlifyHandleRequest, '/ai'],
+]) {
+  test(`DELETE /v1/responses/{id} is forwarded under a gpt-5*,gpt-4.1 allowlist with no body (${name})`, async () => {
+    const stub = stubFetch(() => Response.json({ id: 'resp_abc', object: 'response', deleted: true }));
+    try {
+      const res = await handle(
+        new Request(`https://ai.bookora.net${prefix}/v1/responses/resp_abc`, {
+          method: 'DELETE',
+          headers: { authorization: KEY, 'x-proxy-secret': SECRET, accept: 'application/json' },
+        }),
+        { PROXY_SECRET: SECRET, ALLOWED_MODELS: RESPONSES_ALLOWLIST },
+      );
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).deleted, true);
+      assert.equal(stub.captured.length, 1);
+      assert.equal(stub.captured[0].url, 'https://api.openai.com/v1/responses/resp_abc');
+      assert.equal(stub.captured[0].init.method, 'DELETE');
+      assert.equal(stub.captured[0].init.body, undefined);
+      assert.equal(stub.captured[0].init.headers.get('authorization'), KEY);
+      assert.equal(stub.captured[0].init.headers.get('x-proxy-secret'), null);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  test(`a ~1.9 MB gpt-5-mini body with input_image data URLs passes the default cap (${name})`, async () => {
+    const stub = stubFetch(() => Response.json({ id: 'resp_img', status: 'queued' }));
+    try {
+      const text = visionBody(1_900_000);
+      const res = await handle(rawPost(`${prefix}/v1/responses`, text), {
+        PROXY_SECRET: SECRET,
+        ALLOWED_MODELS: RESPONSES_ALLOWLIST,
+      });
+      assert.equal(res.status, 200);
+      assert.equal(stub.captured.length, 1);
+      const forwarded = stub.captured[0].init.body;
+      const size =
+        typeof forwarded === 'string' ? forwarded.length : new Uint8Array(forwarded).byteLength;
+      assert.equal(size, 1_900_000);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  test(`the same body past 2 097 152 bytes is 413 payload_too_large, never sent upstream (${name})`, async () => {
+    const stub = stubFetch(okJson);
+    try {
+      const res = await handle(rawPost(`${prefix}/v1/responses`, visionBody(2_097_153)), {
+        PROXY_SECRET: SECRET,
+        ALLOWED_MODELS: RESPONSES_ALLOWLIST,
+      });
+      assert.equal(res.status, 413);
+      assert.equal((await res.json()).error.code, 'payload_too_large');
+      assert.equal(stub.captured.length, 0);
+    } finally {
+      stub.restore();
+    }
+  });
+}

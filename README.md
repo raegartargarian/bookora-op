@@ -21,7 +21,14 @@ fall back on, by design. Compromising the proxy host does not leak the key,
 because the key is never written to its disk or its env.
 
 Used by `backend/src/workers/blog/` (the AI blog pipeline) and the
-procedure-encyclopedia / landing-page copy generators.
+procedure-encyclopedia / landing-page copy generators, and — since the photo
+import («ثبت اطلاعات از روی عکس», `backend/src/ai-import/`) — for vision reads of
+photographed clinic records: a background `POST /v1/responses` on `gpt-5-mini`
+(fallback `gpt-4.1`) carrying the page as `input_image` data URLs, kept under
+1.9 MB, then `DELETE /v1/responses/{id}` straight after the read. Those calls DO
+carry patient data; they need no relay change (the default 2 MiB cap and a
+`gpt-5*,gpt-4.1` allowlist already admit them), and the Node and Deno suites pin
+that (`DELETE` forwarding, a ~1.9 MB image body, and the 413 just past 2 MiB).
 
 ---
 
@@ -293,7 +300,10 @@ and a poll dropped in transit is simply retried on the next tick.
 
 The request body carries the alias (`gpt-5`, `gpt-4.1`); OpenAI may echo a dated
 snapshot name in the response, which the relay never inspects. Stored background
-responses hold platform marketing copy only, never patient data.
+responses of the content pipelines hold platform marketing copy only; the photo
+import's hold photographed patient records and are deleted straight after the
+read (`DELETE /v1/responses/{id}`, retried by the backend's five-minute sweep until
+it succeeds).
 
 **No proxy change is required on the live Deno app beyond widening
 `ALLOWED_MODELS`.** It already forwards any `/v1/*` path and method. The raised

@@ -472,6 +472,112 @@ Deno.test("gpt-4.1-mini is refused by a gpt-5*,gpt-4.1 allowlist", async () => {
   }
 });
 
+// --- «ثبت اطلاعات از روی عکس»: vision reads with delete-after-read -----------
+//
+// The photo import sends a photographed page as `input_image` data URLs in a
+// background Responses call on `gpt-5-mini`, keeps the body under 1.9 MB (the
+// default cap is 2 MiB), and deletes the stored response after reading it. No
+// relay change is needed for any of it; these pin that it stays that way.
+
+/** A Responses body carrying data-URL images, padded to exactly `bytes`. */
+function visionBody(bytes: number): string {
+  const shell = {
+    model: "gpt-5-mini",
+    instructions: "transcribe",
+    background: true,
+    store: true,
+    input: [
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text: "A clinic patient list." },
+          { type: "input_image", image_url: "data:image/jpeg;base64,", detail: "low" },
+          { type: "input_image", image_url: "data:image/jpeg;base64,", detail: "high" },
+        ],
+      },
+    ],
+  };
+  const pad = Math.max(0, bytes - JSON.stringify(shell).length);
+  shell.input[0].content[1].image_url += "A".repeat(Math.floor(pad / 2));
+  shell.input[0].content[2].image_url += "A".repeat(pad - Math.floor(pad / 2));
+  const text = JSON.stringify(shell);
+  assertEquals(text.length, bytes);
+  return text;
+}
+
+function rawPost(path: string, text: string) {
+  return new Request(`https://ai.bookora.net${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: KEY,
+      "x-proxy-secret": SECRET,
+      "content-length": String(text.length),
+    },
+    body: text,
+  });
+}
+
+Deno.test("DELETE /v1/responses/{id} is forwarded under a gpt-5*,gpt-4.1 allowlist with no body", async () => {
+  const stub = stubFetch(() =>
+    Response.json({ id: "resp_abc", object: "response", deleted: true })
+  );
+  try {
+    const res = await handleRequest(
+      new Request("https://ai.bookora.net/v1/responses/resp_abc", {
+        method: "DELETE",
+        headers: { authorization: KEY, "x-proxy-secret": SECRET, accept: "application/json" },
+      }),
+      env({ PROXY_SECRET: SECRET, ALLOWED_MODELS: RESPONSES_ALLOWLIST }),
+    );
+    assertEquals(res.status, 200);
+    assertEquals((await res.json()).deleted, true);
+    assertEquals(stub.captured.length, 1);
+    assertEquals(stub.captured[0].url, "https://api.openai.com/v1/responses/resp_abc");
+    assertEquals(stub.captured[0].init.method, "DELETE");
+    assertEquals(stub.captured[0].init.body, undefined);
+    const headers = stub.captured[0].init.headers as Headers;
+    assertEquals(headers.get("authorization"), KEY);
+    assertEquals(headers.get("x-proxy-secret"), null);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("a ~1.9 MB gpt-5-mini body with input_image data URLs passes the default cap and allowlist", async () => {
+  const stub = stubFetch(() => Response.json({ id: "resp_img", status: "queued" }));
+  try {
+    const res = await handleRequest(
+      rawPost("/v1/responses", visionBody(1_900_000)),
+      env({ PROXY_SECRET: SECRET, ALLOWED_MODELS: RESPONSES_ALLOWLIST }),
+    );
+    assertEquals(res.status, 200);
+    assertEquals(stub.captured.length, 1);
+    const forwarded = stub.captured[0].init.body;
+    const size = typeof forwarded === "string"
+      ? forwarded.length
+      : new Uint8Array(forwarded as ArrayBuffer).byteLength;
+    assertEquals(size, 1_900_000);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("the same body past 2 097 152 bytes is 413 payload_too_large, never sent upstream", async () => {
+  const stub = stubFetch(okJson);
+  try {
+    const res = await handleRequest(
+      rawPost("/v1/responses", visionBody(2_097_153)),
+      env({ PROXY_SECRET: SECRET, ALLOWED_MODELS: RESPONSES_ALLOWLIST }),
+    );
+    assertEquals(res.status, 413);
+    assertEquals((await res.json()).error.code, "payload_too_large");
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
 // --- telegram --------------------------------------------------------------
 
 Deno.test("resolveTelegramPath only admits the allowlisted Bot API methods", () => {
