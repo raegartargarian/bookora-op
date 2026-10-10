@@ -10,7 +10,7 @@
  *   refused with 503 and /healthz reports `misconfigured`, because a relay that
  *   serves without a secret is an open relay to api.openai.com on our hostname),
  *   ALLOWED_MODELS (exact ids or `prefix*`; must list both the primary and the
- *   fallback model, e.g. `gpt-5*,gpt-4.1`), MAX_BODY_BYTES, UPSTREAM_TIMEOUT_MS
+ *   fallback model, e.g. `gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small`), MAX_BODY_BYTES, UPSTREAM_TIMEOUT_MS
  *   (time to response HEADERS only, default 120000).
  *
  * The backend uses the Responses API in background mode — `POST /v1/responses`,

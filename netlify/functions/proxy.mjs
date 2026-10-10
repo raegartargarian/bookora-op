@@ -17,7 +17,7 @@
  * Site env vars: PROXY_SECRET (REQUIRED — the guard fails closed; without it
  * every request is refused with 503 and /healthz reports `misconfigured`),
  * ALLOWED_MODELS (exact ids or `prefix*`; must list both the primary and the
- * fallback model, e.g. `gpt-5*,gpt-4.1`), MAX_BODY_BYTES,
+ * fallback model, e.g. `gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small`), MAX_BODY_BYTES,
  * UPSTREAM_TIMEOUT_MS (time to headers, default 9000). No OpenAI key lives here — it arrives in the
  * `Authorization` header from the backend and is forwarded untouched.
  */

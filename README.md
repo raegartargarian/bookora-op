@@ -27,7 +27,7 @@ photographed clinic records: a background `POST /v1/responses` on `gpt-5-mini`
 (fallback `gpt-4.1`) carrying the page as `input_image` data URLs, kept under
 1.9 MB, then `DELETE /v1/responses/{id}` straight after the read. Those calls DO
 carry patient data; they need no relay change (the default 2 MiB cap and a
-`gpt-5*,gpt-4.1` allowlist already admit them), and the Node and Deno suites pin
+`gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small` allowlist already admit them), and the Node and Deno suites pin
 that (`DELETE` forwarding, a ~1.9 MB image body, and the 413 just past 2 MiB).
 
 ---
@@ -144,23 +144,24 @@ it before the VPS depends on this**, then set `OPENAI_BASE_URL` to
 | Var | Required | Meaning |
 |---|---|---|
 | `PROXY_SECRET` | **yes — the guard fails closed** | Shared guard. Must match `OPENAI_PROXY_SECRET` on the backend. Sent as the `x-proxy-secret` header. If it is unset or blank the relay refuses every request with **503 `proxy_not_configured`**, logs `[bookora-openai-proxy] FATAL` once, and `/healthz` answers **503 `misconfigured`** — it never serves unauthenticated. Serving without it would be an open, anonymising relay to `api.openai.com` on our hostname, at a public URL. |
-| `ALLOWED_MODELS` | no | Comma-separated model allowlist, e.g. `gpt-5*,gpt-4.1`. Each entry is an exact id, or a prefix ending in `*` (`gpt-5*` matches `gpt-5`, `gpt-5-mini`, `gpt-5-2025-08-07`, but never `gpt-4.1-mini`). When set, a JSON body whose `model` is not admitted gets 403 `model_not_allowed`; requests with no JSON body or no `model` (polls, cancels, `/v1/models`) pass. **List both the backend's `OPENAI_MODEL` and `OPENAI_FALLBACK_MODEL`**, or the fallback is refused. Leave unset to allow every model. |
+| `ALLOWED_MODELS` | no | Comma-separated model allowlist, e.g. `gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small`. Each entry is an exact id, or a prefix ending in `*` (`gpt-5*` matches `gpt-5`, `gpt-5-mini`, `gpt-5-2025-08-07`, but never `gpt-4.1-mini`). When set, a JSON body whose `model` is not admitted gets 403 `model_not_allowed`; requests with no JSON body or no `model` (polls, cancels, `/v1/models`) pass. **List both the backend's `OPENAI_MODEL` and `OPENAI_FALLBACK_MODEL`**, or the fallback is refused. Leave unset to allow every model. |
 | `MAX_BODY_BYTES` | no | Request-body cap, default `2097152` (2 MiB). Over the cap → 413. |
 | `UPSTREAM_TIMEOUT_MS` | no | How long to wait for OpenAI's **response headers**, default `120000` (Deno, Cloudflare) / `9000` (Netlify). The timer is cleared the moment headers arrive, so a long streaming generation is never truncated. Background create/poll/cancel answer in seconds; the 120s default only covers the backend's synchronous fallback. |
 
 Generate the secret with `openssl rand -hex 32`.
 
-Already set on the live app: `PROXY_SECRET` (stored as a secret, so its value is
-write-only — the API returns `null` for it) and `ALLOWED_MODELS=gpt-4.1,gpt-4.1-mini`,
-which matches the backend's old `OPENAI_MODEL=gpt-4.1`. The backend now defaults to
-`OPENAI_MODEL=gpt-5` with `OPENAI_FALLBACK_MODEL=gpt-4.1`, so the live value must
-become `gpt-5*,gpt-4.1` **before** the VPS switches models — see the owner checklist
+The backend defaults to `OPENAI_MODEL=gpt-6.1-sol` with
+`OPENAI_FALLBACK_MODEL=gpt-4.1`. Add `gpt-6.1-sol` to the deployed relay allowlist
+**before** switching the VPS, preserving its other allowed models. The example
+below also admits legacy content/vision calls, image generation and embeddings.
+An older relay allowlist may silently send new content through the fallback;
+confirm the returned model when checking deployment. See the owner checklist
 under *Responses API + background polling*.
 
 ```bash
 deno deploy env add --secret PROXY_SECRET "$(openssl rand -hex 32)" \
   --org raegartargarian --app bookora-op
-deno deploy env add ALLOWED_MODELS 'gpt-5*,gpt-4.1' \
+deno deploy env add ALLOWED_MODELS 'gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small' \
   --org raegartargarian --app bookora-op
 deno deploy env list --org raegartargarian --app bookora-op
 ```
@@ -195,7 +196,7 @@ ID=$(curl -sS https://ai.bookora.net/v1/responses \
   -H "x-proxy-secret: $OPENAI_PROXY_SECRET" \
   -H "Authorization: Bearer $OPENAI_API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"gpt-5","input":"یک جمله بنویس","background":true,"store":true}' | jq -r .id)
+  -d '{"model":"gpt-6.1-sol","input":"یک جمله بنویس","background":true,"store":true}' | jq -r .id)
 curl -sS "https://ai.bookora.net/v1/responses/$ID" \
   -H "x-proxy-secret: $OPENAI_PROXY_SECRET" \
   -H "Authorization: Bearer $OPENAI_API_KEY" | jq '{status, output_text}'
@@ -257,9 +258,18 @@ development, and prefer Deno Deploy for production.
 OPENAI_BASE_URL=https://ai.bookora.net/v1     # this proxy, INCLUDING /v1
 OPENAI_API_KEY=sk-proj-...                   # the real OpenAI key — only the VPS holds it
 OPENAI_PROXY_SECRET=<same value as PROXY_SECRET on the proxy>
-OPENAI_MODEL=gpt-5                           # primary model for blog/SEO generation
+OPENAI_MODEL=gpt-6.1-sol                           # primary model for blog/SEO generation
 OPENAI_FALLBACK_MODEL=gpt-4.1                # tried once on a model-level failure; empty disables
 ```
+
+GPT-6.1 Sol is the shared writing model for blog posts, encyclopedia and landing
+copy, quizzes and daily facts. Long articles retain `medium` reasoning; landing
+copy, daily content and editing use `low`. A legacy `minimal` setting is sent as
+`low` on GPT-6. Temperature is omitted for reasoning models. Primary cost rates
+use $2 input / $0.10 cached input / $10 output per million tokens at the existing
+1,100,000 rial/USD snapshot; maintain the exchange-rate snapshot for your own
+deployment. Existing `.env` values override code defaults. Model capabilities
+and prices: [official model documentation](https://developers.openai.com/api/docs/models/gpt-6.1-sol).
 
 The backend's `HttpOpenAiClient` appends `/responses` (and `/responses/{id}`,
 `/responses/{id}/cancel`) to the base URL — which is why `OPENAI_BASE_URL` ends
@@ -298,7 +308,7 @@ and a poll dropped in transit is simply retried on the next tick.
 | `GET /v1/responses/{id}` | none, every ~3s until `completed` / `failed` / `incomplete` / `cancelled` | no `model`, passes |
 | `POST /v1/responses/{id}/cancel` | empty, best-effort on the backend's deadline | no `model`, passes |
 
-The request body carries the alias (`gpt-5`, `gpt-4.1`); OpenAI may echo a dated
+The request body carries the alias (`gpt-6.1-sol`, `gpt-4.1`); OpenAI may echo a dated
 snapshot name in the response, which the relay never inspects. Stored background
 responses of the content pipelines hold platform marketing copy only; the photo
 import's hold photographed patient records and are deleted straight after the
@@ -313,14 +323,14 @@ without redeploying it.
 
 ### Owner checklist
 
-1. On Deno Deploy, set `ALLOWED_MODELS=gpt-5*,gpt-4.1` **first**. If the VPS
-   switches to `gpt-5` while the relay still allows only `gpt-4.1,gpt-4.1-mini`,
+1. On Deno Deploy, set `ALLOWED_MODELS=gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small` **first**. If the VPS
+   switches to `gpt-6.1-sol` while the relay still allows only `gpt-4.1,gpt-4.1-mini`,
    every primary call gets 403 `model_not_allowed` and silently runs on the
    fallback.
    ```bash
-   deno deploy env add ALLOWED_MODELS 'gpt-5*,gpt-4.1' --org raegartargarian --app bookora-op
+   deno deploy env add ALLOWED_MODELS 'gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small' --org raegartargarian --app bookora-op
    ```
-2. Confirm: a `POST /v1/responses` with `"model":"gpt-5","background":true` returns
+2. Confirm: a `POST /v1/responses` with `"model":"gpt-6.1-sol","background":true` returns
    an `id`, and `GET /v1/responses/<id>` returns its status.
 3. Then switch `OPENAI_MODEL` (and the new `OPENAI_*` settings) on the VPS and
    redeploy the backend.

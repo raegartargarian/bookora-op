@@ -374,7 +374,7 @@ Deno.test("an unreachable upstream becomes a 502 with a clear body", async () =>
 // The poll and the cancel carry no model, so the allowlist must let them through;
 // the create carries the alias, which a `prefix*` entry has to admit.
 
-const RESPONSES_ALLOWLIST = "gpt-5*,gpt-4.1";
+const RESPONSES_ALLOWLIST = "gpt-6.1-sol,gpt-5*,gpt-4.1";
 
 Deno.test("isModelAllowed matches exact entries and trailing-* prefixes only", () => {
   const allowed = parseAllowedModels(RESPONSES_ALLOWLIST);
@@ -382,6 +382,8 @@ Deno.test("isModelAllowed matches exact entries and trailing-* prefixes only", (
   assert(isModelAllowed("gpt-5-mini", allowed));
   assert(isModelAllowed("gpt-5-2025-08-07", allowed));
   assert(isModelAllowed("gpt-4.1", allowed));
+  assert(isModelAllowed("gpt-6.1-sol", allowed));
+  assert(!isModelAllowed("gpt-6-astra", allowed));
   // An exact entry is not a prefix, and a wildcard never leaks to another family.
   assert(!isModelAllowed("gpt-4.1-mini", allowed));
   assert(!isModelAllowed("gpt-4.1-2025-04-14", allowed));
@@ -390,6 +392,24 @@ Deno.test("isModelAllowed matches exact entries and trailing-* prefixes only", (
   // No allowlist configured: everything passes.
   assert(isModelAllowed("anything", parseAllowedModels(undefined)));
 });
+
+for (const path of ["/v1/responses", "/v1/chat/completions"]) {
+  Deno.test(`gpt-6.1-sol passes the content-model allowlist at ${path}`, async () => {
+    const stub = stubFetch(() => Response.json({ id: "resp_abc", status: "queued" }));
+    try {
+      const body = { model: "gpt-6.1-sol", input: "سلام", reasoning: { effort: "low" } };
+      const res = await handleRequest(
+        post(path, body, { "x-proxy-secret": SECRET }),
+        env({ PROXY_SECRET: SECRET, ALLOWED_MODELS: RESPONSES_ALLOWLIST }),
+      );
+      assertEquals(res.status, 200);
+      assertEquals(stub.captured[0].url, `https://api.openai.com${path}`);
+      assertEquals(await new Response(stub.captured[0].init.body).json(), body);
+    } finally {
+      stub.restore();
+    }
+  });
+}
 
 Deno.test("the default header timeout is 120s", () => {
   assertEquals(DEFAULT_TIMEOUT_MS, 120000);

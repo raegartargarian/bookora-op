@@ -349,7 +349,7 @@ test('/healthz reports the misconfiguration loudly instead of answering ok', asy
 // The poll and the cancel carry no model, so the allowlist must let them through;
 // the create carries the alias, which a `prefix*` entry has to admit.
 
-const RESPONSES_ALLOWLIST = 'gpt-5*,gpt-4.1';
+const RESPONSES_ALLOWLIST = 'gpt-6.1-sol,gpt-5*,gpt-4.1';
 
 test('isModelAllowed matches exact entries and trailing-* prefixes only', () => {
   for (const check of [isModelAllowed, netlifyIsModelAllowed]) {
@@ -358,6 +358,8 @@ test('isModelAllowed matches exact entries and trailing-* prefixes only', () => 
     assert.equal(check('gpt-5-mini', allowed), true);
     assert.equal(check('gpt-5-2025-08-07', allowed), true);
     assert.equal(check('gpt-4.1', allowed), true);
+    assert.equal(check('gpt-6.1-sol', allowed), true);
+    assert.equal(check('gpt-6-astra', allowed), false);
     // An exact entry is not a prefix, and a wildcard never leaks to another family.
     assert.equal(check('gpt-4.1-mini', allowed), false);
     assert.equal(check('gpt-4.1-2025-04-14', allowed), false);
@@ -367,6 +369,26 @@ test('isModelAllowed matches exact entries and trailing-* prefixes only', () => 
     assert.equal(check('anything', parseAllowedModels(undefined)), true);
   }
 });
+
+for (const [name, handler] of [['worker', handleRequest], ['netlify', netlifyHandleRequest]]) {
+  for (const path of ['/v1/responses', '/v1/chat/completions']) {
+    test(`gpt-6.1-sol passes the content-model allowlist at ${path} (${name})`, async () => {
+      const stub = stubFetch(okJson);
+      try {
+        const body = { model: 'gpt-6.1-sol', input: 'سلام', reasoning: { effort: 'low' } };
+        const res = await handler(
+          post(path, body, { 'x-proxy-secret': SECRET }),
+          { PROXY_SECRET: SECRET, ALLOWED_MODELS: RESPONSES_ALLOWLIST },
+        );
+        assert.equal(res.status, 200);
+        assert.equal(stub.captured[0].url, `https://api.openai.com${path}`);
+        assert.deepEqual(await new Response(stub.captured[0].init.body).json(), body);
+      } finally {
+        stub.restore();
+      }
+    });
+  }
+}
 
 test('the default header timeout is 120s (worker) and stays 9s (netlify)', () => {
   assert.equal(DEFAULT_TIMEOUT_MS, 120000);

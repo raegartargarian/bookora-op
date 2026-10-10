@@ -38,7 +38,7 @@
  *                         exact ids, or a prefix ending in `*` (`gpt-5*` matches
  *                         `gpt-5`, `gpt-5-mini`, `gpt-5-2025-08-07`). It must list
  *                         BOTH the backend's primary and fallback model, e.g.
- *                         `gpt-5*,gpt-4.1`, or the fallback is refused with 403.
+ *                         `gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small`, or the fallback is refused with 403.
  *   - MAX_BODY_BYTES      optional request-body cap (default 2097152 = 2 MiB)
  *   - FETCH_ALLOWED_HOSTS  optional host allowlist for `/fetch` (`*.example.com` ok)
  *   - FETCH_MAX_BODY_BYTES optional cap for `/fetch` responses (default 15 MiB)
