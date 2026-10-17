@@ -9,12 +9,15 @@
  */
 import { assert, assertEquals } from "jsr:@std/assert@^1.0.8";
 import {
+  bearerKey,
   DEFAULT_TIMEOUT_MS,
   extractModel,
   handleRequest,
   isFetchTargetAllowed,
   isModelAllowed,
   parseAllowedModels,
+  type RealtimeDeps,
+  type RelaySocket,
   resolveTelegramPath,
   resolveUpstreamPath,
   safeEqual,
@@ -726,4 +729,129 @@ Deno.test("/fetch needs the secret, refuses POST and bad URLs, and passes the bo
   } finally {
     stub.restore();
   }
+});
+
+// --- realtime WebSocket relay ------------------------------------------------
+
+class FakeSocket extends EventTarget implements RelaySocket {
+  readyState = 0;
+  sent: unknown[] = [];
+  closedWith: [number | undefined, string | undefined] | null = null;
+  send(data: unknown) {
+    this.sent.push(data);
+  }
+  close(code?: number, reason?: string) {
+    this.closedWith = [code, reason];
+    this.readyState = 3;
+  }
+  open() {
+    this.readyState = 1;
+    this.dispatchEvent(new Event("open"));
+  }
+  receive(data: string) {
+    this.dispatchEvent(new MessageEvent("message", { data }));
+  }
+  remoteClose(code: number, reason = "") {
+    this.readyState = 3;
+    this.dispatchEvent(new CloseEvent("close", { code, reason }));
+  }
+}
+
+function fakeRealtime() {
+  const client = new FakeSocket();
+  const upstream = new FakeSocket();
+  const calls: { url: string; protocols: string[] }[] = [];
+  const deps: RealtimeDeps = {
+    upgrade: () => ({ socket: client, response: new Response(null, { status: 200 }) }),
+    connect: (url, protocols) => {
+      calls.push({ url, protocols });
+      return upstream;
+    },
+  };
+  return { client, upstream, calls, deps };
+}
+
+function wsRequest(path: string, headers: Record<string, string> = {}) {
+  return new Request(`https://p.example${path}`, {
+    headers: { upgrade: "websocket", "x-proxy-secret": SECRET, authorization: KEY, ...headers },
+  });
+}
+
+Deno.test("bearerKey extracts the bare key", () => {
+  assertEquals(bearerKey("Bearer sk-abc"), "sk-abc");
+  assertEquals(bearerKey("bearer sk-abc"), "sk-abc");
+  assertEquals(bearerKey("sk-abc"), null);
+  assertEquals(bearerKey(null), null);
+});
+
+Deno.test("realtime refuses a non-upgrade, a missing key, a missing or disallowed model", async () => {
+  const fake = fakeRealtime();
+  const vars = env({ PROXY_SECRET: SECRET, ALLOWED_MODELS: "gpt-realtime*" });
+  const plain = await handleRequest(
+    new Request("https://p.example/v1/realtime?model=gpt-realtime", {
+      headers: { "x-proxy-secret": SECRET, authorization: KEY },
+    }),
+    vars,
+    fake.deps,
+  );
+  assertEquals(plain.status, 426);
+  const noKey = await handleRequest(
+    wsRequest("/v1/realtime?model=gpt-realtime", { authorization: "" }),
+    vars,
+    fake.deps,
+  );
+  assertEquals(noKey.status, 401);
+  const noModel = await handleRequest(wsRequest("/v1/realtime"), vars, fake.deps);
+  assertEquals(noModel.status, 400);
+  const denied = await handleRequest(wsRequest("/v1/realtime?model=gpt-4.1"), vars, fake.deps);
+  assertEquals(denied.status, 403);
+  const noSecret = await handleRequest(
+    wsRequest("/v1/realtime?model=gpt-realtime", { "x-proxy-secret": "wrong" }),
+    vars,
+    fake.deps,
+  );
+  assertEquals(noSecret.status, 403);
+  assertEquals(fake.calls.length, 0);
+});
+
+Deno.test("realtime authenticates upstream by subprotocol and relays frames both ways", async () => {
+  const fake = fakeRealtime();
+  const res = await handleRequest(
+    wsRequest("/v1/realtime?model=gpt-realtime"),
+    env({ PROXY_SECRET: SECRET, ALLOWED_MODELS: "gpt-realtime*" }),
+    fake.deps,
+  );
+  assertEquals(res.status, 200);
+  assertEquals(fake.calls[0].url, "wss://api.openai.com/v1/realtime?model=gpt-realtime");
+  assertEquals(fake.calls[0].protocols, ["realtime", "openai-insecure-api-key.sk-test-key"]);
+
+  // A frame sent before upstream opens is held, then flushed in order.
+  fake.client.readyState = 1;
+  fake.client.receive('{"type":"session.update"}');
+  assertEquals(fake.upstream.sent.length, 0);
+  fake.upstream.open();
+  fake.client.receive('{"type":"input_audio_buffer.append"}');
+  assertEquals(fake.upstream.sent, [
+    '{"type":"session.update"}',
+    '{"type":"input_audio_buffer.append"}',
+  ]);
+  fake.upstream.receive('{"type":"response.output_audio.delta"}');
+  assertEquals(fake.client.sent, ['{"type":"response.output_audio.delta"}']);
+
+  // Upstream hanging up closes the client with the same code.
+  fake.upstream.remoteClose(1000, "done");
+  assertEquals(fake.client.closedWith, [1000, "done"]);
+});
+
+Deno.test("realtime never forwards a reserved close code", async () => {
+  const fake = fakeRealtime();
+  await handleRequest(
+    wsRequest("/v1/realtime?model=gpt-realtime"),
+    env({ PROXY_SECRET: SECRET }),
+    fake.deps,
+  );
+  fake.client.readyState = 1;
+  fake.upstream.open();
+  fake.client.remoteClose(1006);
+  assertEquals(fake.upstream.closedWith?.[0], 1011);
 });

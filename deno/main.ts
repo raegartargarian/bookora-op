@@ -43,6 +43,9 @@
  *   - FETCH_ALLOWED_HOSTS  optional host allowlist for `/fetch` (`*.example.com` ok)
  *   - FETCH_MAX_BODY_BYTES optional cap for `/fetch` responses (default 15 MiB)
  *   - TELEGRAM_MAX_BODY_BYTES optional cap for `/telegram/*` uploads (default 10 MiB)
+ *   - REALTIME_MAX_SECONDS optional cap on one `/v1/realtime` WebSocket session
+ *                         (default 1800). ALLOWED_MODELS must admit the phone
+ *                         assistant's model too, e.g. `gpt-realtime*`.
  *   - UPSTREAM_TIMEOUT_MS optional time to wait for upstream response HEADERS
  *                         (default 120000). Once headers arrive the timer is
  *                         cleared so long streaming generations are never cut.
@@ -243,6 +246,122 @@ async function relayTelegram(request: Request, url: URL, env: EnvSource): Promis
   }
 }
 
+/**
+ * ── REALTIME (phone assistant) ───────────────────────────────────────────────
+ *
+ * The phone assistant (`backend/src/voice/`) streams a live call to the
+ * Realtime API over ONE long-lived WebSocket:
+ *
+ *   GET /v1/realtime?model=<m>  (Upgrade: websocket)  ──▶  wss://api.openai.com/v1/realtime?model=<m>
+ *
+ * Behind the same `x-proxy-secret`, the same `ALLOWED_MODELS` (read from the
+ * `model` query parameter, since there is no body), and the same stance on the
+ * key: it arrives in `Authorization` and is handed upstream as OpenAI's
+ * `openai-insecure-api-key.<key>` subprotocol — the documented way to
+ * authenticate a WebSocket without custom headers, which keeps this portable
+ * across runtimes. Frames are relayed verbatim in both directions; nothing is
+ * logged. `REALTIME_MAX_SECONDS` (default 1800) bounds a session that never
+ * hangs up, so a stuck call cannot bill forever.
+ */
+const REALTIME_UPSTREAM = "wss://api.openai.com/v1/realtime";
+const DEFAULT_REALTIME_MAX_SECONDS = 1800;
+
+/** The two halves of a WebSocket the relay needs; real sockets and test fakes both fit. */
+export interface RelaySocket {
+  readyState: number;
+  send(data: string | ArrayBuffer | Blob | ArrayBufferView): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: string, listener: (event: Event) => void): void;
+}
+
+export interface RealtimeDeps {
+  upgrade(request: Request): { socket: RelaySocket; response: Response };
+  connect(url: string, protocols: string[]): RelaySocket;
+}
+
+const OPEN = 1;
+
+/** The bare key from `Authorization: Bearer <key>`, or null. */
+export function bearerKey(header: string | null): string | null {
+  const match = /^Bearer\s+(\S+)$/i.exec(header ?? "");
+  return match ? match[1] : null;
+}
+
+/** Close codes 1005/1006/1015 are reserved for the runtime; never send them. */
+function closeCode(code: number): number {
+  return code === 1000 || (code >= 3000 && code <= 4999) ? code : 1011;
+}
+
+export function relayRealtime(
+  request: Request,
+  url: URL,
+  env: EnvSource,
+  deps: RealtimeDeps,
+): Response {
+  if ((request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
+    return apiError(426, "This path only accepts a WebSocket upgrade.", "upgrade_required");
+  }
+  const key = bearerKey(request.headers.get("authorization"));
+  if (!key) {
+    return apiError(
+      401,
+      "Missing Authorization header. This proxy stores no API key; the caller must send it.",
+      "missing_authorization",
+      "invalid_request_error",
+    );
+  }
+  const model = url.searchParams.get("model");
+  if (!model) return apiError(400, "The model query parameter is required.", "missing_model");
+  const allowedModels = parseAllowedModels(env.get("ALLOWED_MODELS"));
+  if (!isModelAllowed(model, allowedModels)) {
+    return apiError(403, `Model '${model}' is not allowed by this proxy.`, "model_not_allowed");
+  }
+
+  const { socket: client, response } = deps.upgrade(request);
+  const upstream = deps.connect(`${REALTIME_UPSTREAM}${url.search}`, [
+    "realtime",
+    `openai-insecure-api-key.${key}`,
+  ]);
+
+  // The client may speak before upstream is open; hold those frames in order.
+  const pending: (string | ArrayBuffer | Blob)[] = [];
+  let closed = false;
+  const maxMs = positiveInt(env.get("REALTIME_MAX_SECONDS"), DEFAULT_REALTIME_MAX_SECONDS) * 1000;
+  const timer = setTimeout(() => shutdown(4000, "session time limit"), maxMs);
+
+  function shutdown(code: number, reason: string) {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    for (const ws of [client, upstream]) {
+      try {
+        if (ws.readyState <= OPEN) ws.close(closeCode(code), reason.slice(0, 120));
+      } catch { /* already gone */ }
+    }
+  }
+
+  client.addEventListener("message", (event) => {
+    const data = (event as MessageEvent).data;
+    if (upstream.readyState === OPEN) upstream.send(data);
+    else pending.push(data);
+  });
+  upstream.addEventListener("open", () => {
+    for (const data of pending.splice(0)) upstream.send(data);
+  });
+  upstream.addEventListener("message", (event) => {
+    if (client.readyState === OPEN) client.send((event as MessageEvent).data);
+  });
+  for (const [ws, side] of [[client, "client"], [upstream, "upstream"]] as const) {
+    ws.addEventListener("close", (event) => {
+      const { code, reason } = event as CloseEvent;
+      shutdown(code, reason || `${side} closed`);
+    });
+    ws.addEventListener("error", () => shutdown(1011, `${side} error`));
+  }
+
+  return response;
+}
+
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -417,7 +536,16 @@ const INDEX_HTML = `<!doctype html>
 <p>Health check: <code>/healthz</code></p>
 </body></html>`;
 
-export async function handleRequest(request: Request, env: EnvSource): Promise<Response> {
+const denoRealtimeDeps: RealtimeDeps = {
+  upgrade: (request) => Deno.upgradeWebSocket(request),
+  connect: (url, protocols) => new WebSocket(url, protocols),
+};
+
+export async function handleRequest(
+  request: Request,
+  env: EnvSource,
+  realtimeDeps: RealtimeDeps = denoRealtimeDeps,
+): Promise<Response> {
   const url = new URL(request.url);
 
   // Unauthenticated, cheap, and never touches upstream — safe for uptime pings.
@@ -459,6 +587,9 @@ export async function handleRequest(request: Request, env: EnvSource): Promise<R
   const upstreamPath = resolveUpstreamPath(url.pathname);
   if (!upstreamPath) {
     return apiError(404, "Not an OpenAI API path — expected /v1/...", "unknown_path");
+  }
+  if (upstreamPath === "/v1/realtime") {
+    return relayRealtime(request, url, env, realtimeDeps);
   }
 
   if (!request.headers.get("authorization")) {

@@ -388,6 +388,16 @@ public/index.html             noindex placeholder page
 test/worker.test.mjs          node:test suite for the Worker + Netlify builds
 ```
 
+## Realtime route (phone assistant)
+
+`GET /v1/realtime?model=<m>` with `Upgrade: websocket` is relayed to
+`wss://api.openai.com/v1/realtime?model=<m>`, frames verbatim both ways, behind the same
+`x-proxy-secret`. The key arrives in `Authorization` and goes upstream as OpenAI's
+`openai-insecure-api-key.<key>` subprotocol — never stored. `ALLOWED_MODELS` is checked
+against the `model` query parameter, so it must admit the assistant's model (`gpt-realtime*`).
+`REALTIME_MAX_SECONDS` (default 1800) caps one session. Used by `backend/src/voice/`
+(`docs/VOICE.md`). Only `deno/main.ts` implements this route.
+
 ## Telegram route
 
 `POST /telegram/bot<token>/<method>` forwards to `https://api.telegram.org/bot<token>/<method>`,
