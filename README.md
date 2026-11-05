@@ -27,7 +27,7 @@ photographed clinic records: a background `POST /v1/responses` on `gpt-5-mini`
 (fallback `gpt-4.1`) carrying the page as `input_image` data URLs, kept under
 1.9 MB, then `DELETE /v1/responses/{id}` straight after the read. Those calls DO
 carry patient data; they need no relay change (the default 2 MiB cap and a
-`gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small` allowlist already admit them), and the Node and Deno suites pin
+`gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-2,text-embedding-3-small` allowlist already admit them), and the Node and Deno suites pin
 that (`DELETE` forwarding, a ~1.9 MB image body, and the 413 just past 2 MiB).
 
 ---
@@ -144,7 +144,7 @@ it before the VPS depends on this**, then set `OPENAI_BASE_URL` to
 | Var | Required | Meaning |
 |---|---|---|
 | `PROXY_SECRET` | **yes — the guard fails closed** | Shared guard. Must match `OPENAI_PROXY_SECRET` on the backend. Sent as the `x-proxy-secret` header. If it is unset or blank the relay refuses every request with **503 `proxy_not_configured`**, logs `[bookora-openai-proxy] FATAL` once, and `/healthz` answers **503 `misconfigured`** — it never serves unauthenticated. Serving without it would be an open, anonymising relay to `api.openai.com` on our hostname, at a public URL. |
-| `ALLOWED_MODELS` | no | Comma-separated model allowlist, e.g. `gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-1,text-embedding-3-small`. Each entry is an exact id, or a prefix ending in `*` (`gpt-5*` matches `gpt-5`, `gpt-5-mini`, `gpt-5-2025-08-07`, but never `gpt-4.1-mini`). When set, a JSON body whose `model` is not admitted gets 403 `model_not_allowed`; requests with no JSON body or no `model` (polls, cancels, `/v1/models`) pass. **List both the backend's `OPENAI_MODEL` and `OPENAI_FALLBACK_MODEL`**, or the fallback is refused. Leave unset to allow every model. |
+| `ALLOWED_MODELS` | no | Comma-separated model allowlist, e.g. `gpt-6.1-sol,gpt-5*,gpt-4.1,gpt-image-2,text-embedding-3-small`. Each entry is an exact id, or a prefix ending in `*` (`gpt-5*` matches `gpt-5`, `gpt-5-mini`, `gpt-5-2025-08-07`, but never `gpt-4.1-mini`). When set, a JSON body whose `model` is not admitted gets 403 `model_not_allowed`; requests with no JSON body or no `model` (polls, cancels, `/v1/models`) pass. **List both the backend's `OPENAI_MODEL` and `OPENAI_FALLBACK_MODEL`**, or the fallback is refused. Leave unset to allow every model. |
 | `MAX_BODY_BYTES` | no | Request-body cap, default `2097152` (2 MiB). Over the cap → 413. |
 | `UPSTREAM_TIMEOUT_MS` | no | How long to wait for OpenAI's **response headers**, default `120000` (Deno, Cloudflare) / `9000` (Netlify). The timer is cleared the moment headers arrive, so a long streaming generation is never truncated. Background create/poll/cancel answer in seconds; the 120s default only covers the backend's synchronous fallback. |
 
