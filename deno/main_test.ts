@@ -855,3 +855,53 @@ Deno.test("realtime never forwards a reserved close code", async () => {
   fake.client.remoteClose(1006);
   assertEquals(fake.upstream.closedWith?.[0], 1011);
 });
+
+function multipart(fields: [string, string, boolean?][], boundary = "xBOUNDARYx", quoted = false) {
+  const body = fields
+    .map(([name, value, file]) =>
+      `--${boundary}\r\nContent-Disposition: form-data; name="${name}"${file ? '; filename="a.webm"' : ""}\r\n\r\n${value}\r\n`
+    )
+    .join("") + `--${boundary}--\r\n`;
+  return { body, type: `multipart/form-data; boundary=${quoted ? `"${boundary}"` : boundary}` };
+}
+
+Deno.test("extractModel reads the model part of a multipart body", () => {
+  const enc = new TextEncoder();
+  for (const quoted of [false, true]) {
+    const { body, type } = multipart([["file", "AUDIO", true], ["model", "gpt-4o-transcribe"]], "b-1", quoted);
+    assertEquals(extractModel(enc.encode(body), type), "gpt-4o-transcribe");
+  }
+  const none = multipart([["file", "AUDIO", true], ["language", "fa"]]);
+  assertEquals(extractModel(enc.encode(none.body), none.type), null);
+  const twice = multipart([["model", "gpt-4o-transcribe"], ["model", "gpt-9-secret"]]);
+  assertEquals(extractModel(enc.encode(twice.body), twice.type), null);
+});
+
+Deno.test("the model allowlist applies to multipart bodies and forwards them untouched", async () => {
+  const vars = env({ PROXY_SECRET: SECRET, ALLOWED_MODELS: "gpt-4o-transcribe" });
+  const send = (fields: [string, string, boolean?][]) => {
+    const { body, type } = multipart(fields);
+    return new Request("https://ai.bookora.net/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { "content-type": type, authorization: KEY, "x-proxy-secret": SECRET },
+      body,
+    });
+  };
+  const stub = stubFetch(okJson);
+  try {
+    const ok = await handleRequest(send([["file", "AUDIO", true], ["model", "gpt-4o-transcribe"]]), vars);
+    assertEquals(ok.status, 200);
+    assertEquals(stub.captured.length, 1);
+    assertEquals(
+      new TextDecoder().decode(stub.captured[0].init.body as Uint8Array),
+      multipart([["file", "AUDIO", true], ["model", "gpt-4o-transcribe"]]).body,
+    );
+    const bad = await handleRequest(send([["file", "AUDIO", true], ["model", "gpt-9-secret"]]), vars);
+    assertEquals(bad.status, 403);
+    const missing = await handleRequest(send([["file", "AUDIO", true]]), vars);
+    assertEquals(missing.status, 403);
+    assertEquals(stub.captured.length, 1);
+  } finally {
+    stub.restore();
+  }
+});

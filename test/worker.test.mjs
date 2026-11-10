@@ -597,3 +597,55 @@ for (const [name, handle, prefix] of [
     }
   });
 }
+
+const multipart = (fields, boundary = 'xBOUNDARYx', quoted = false) => {
+  const body = fields
+    .map(([name, value, file]) =>
+      `--${boundary}\r\nContent-Disposition: form-data; name="${name}"${file ? '; filename="a.webm"' : ''}\r\n\r\n${value}\r\n`)
+    .join('') + `--${boundary}--\r\n`;
+  return {
+    body,
+    type: `multipart/form-data; boundary=${quoted ? `"${boundary}"` : boundary}`,
+  };
+};
+
+test('extractModel reads the model part of a multipart body', () => {
+  for (const quoted of [false, true]) {
+    const { body, type } = multipart([['file', 'AUDIO', true], ['model', 'gpt-4o-transcribe']], 'b-1', quoted);
+    assert.equal(extractModel(new TextEncoder().encode(body), type), 'gpt-4o-transcribe');
+  }
+  const none = multipart([['file', 'AUDIO', true], ['language', 'fa']]);
+  assert.equal(extractModel(new TextEncoder().encode(none.body), none.type), null);
+  const twice = multipart([['model', 'gpt-4o-transcribe'], ['model', 'gpt-9-secret']]);
+  assert.equal(extractModel(new TextEncoder().encode(twice.body), twice.type), null);
+});
+
+test('the model allowlist applies to multipart bodies and forwards them untouched', async () => {
+  const env = { PROXY_SECRET: SECRET, ALLOWED_MODELS: 'gpt-4o-transcribe' };
+  const send = (fields) => {
+    const { body, type } = multipart(fields);
+    return new Request('https://ai.bookora.net/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { 'content-type': type, authorization: KEY, 'x-proxy-secret': SECRET },
+      body,
+    });
+  };
+  const stub = stubFetch(okJson);
+  try {
+    const ok = await handleRequest(send([['file', 'AUDIO', true], ['model', 'gpt-4o-transcribe']]), env);
+    assert.equal(ok.status, 200);
+    assert.equal(stub.captured.length, 1);
+    assert.equal(
+      new TextDecoder().decode(stub.captured[0].init.body),
+      multipart([['file', 'AUDIO', true], ['model', 'gpt-4o-transcribe']]).body,
+    );
+    const bad = await handleRequest(send([['file', 'AUDIO', true], ['model', 'gpt-9-secret']]), env);
+    assert.equal(bad.status, 403);
+    const missing = await handleRequest(send([['file', 'AUDIO', true]]), env);
+    assert.equal(missing.status, 403);
+    assert.equal((await missing.json()).error.code, 'model_not_allowed');
+    assert.equal(stub.captured.length, 1);
+  } finally {
+    stub.restore();
+  }
+});

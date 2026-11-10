@@ -501,6 +501,38 @@ export function isModelAllowed(model: string, allowed: Set<string>): boolean {
   return false;
 }
 
+export function isMultipart(contentType: string | null): boolean {
+  return !!contentType && contentType.toLowerCase().includes("multipart/form-data");
+}
+
+/**
+ * The `model` form field of a multipart body (audio transcription). Parses a
+ * copy; the forwarded bytes are untouched. More than one `model` part is
+ * ambiguous (upstream may read the other one), so it yields `null` and the
+ * caller refuses it.
+ */
+function extractMultipartModel(bodyBytes: BufferSource, contentType: string | null): string | null {
+  const m = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType || "");
+  const boundary = m && (m[1] ?? m[2]);
+  if (!boundary) return null;
+  const view = ArrayBuffer.isView(bodyBytes)
+    ? new Uint8Array(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength)
+    : new Uint8Array(bodyBytes as ArrayBuffer);
+  const text = new TextDecoder("latin1").decode(view);
+  const parts = text.split("--" + boundary);
+  let found: string | null = null;
+  let count = 0;
+  for (const part of parts.slice(1)) {
+    const sep = part.indexOf("\r\n\r\n");
+    if (sep < 0) continue;
+    const headers = part.slice(0, sep);
+    if (!/content-disposition:[^\r\n]*;\s*name="model"/i.test(headers)) continue;
+    count += 1;
+    found = part.slice(sep + 4).replace(/\r\n$/, "").trim();
+  }
+  return count === 1 && found ? found : null;
+}
+
 /**
  * When an allowlist is configured, read the `model` field out of a JSON body.
  * Returns the model name, or `null` when the body carries none (embeddings via
@@ -512,6 +544,7 @@ export function extractModel(
   contentType: string | null,
 ): string | null {
   if (!bodyBytes || bodyBytes.byteLength === 0) return null;
+  if (isMultipart(contentType)) return extractMultipartModel(bodyBytes, contentType);
   if (!contentType || !contentType.toLowerCase().includes("json")) return null;
   try {
     const parsed = JSON.parse(new TextDecoder().decode(bodyBytes));
@@ -618,7 +651,13 @@ export async function handleRequest(
 
   const allowedModels = parseAllowedModels(env.get("ALLOWED_MODELS"));
   if (allowedModels.size > 0) {
-    const model = extractModel(bodyBytes, request.headers.get("content-type"));
+    const contentType = request.headers.get("content-type");
+    const model = extractModel(bodyBytes, contentType);
+    // A multipart body is never "no model": the field is the only thing
+    // naming it, so a missing/ambiguous one is refused rather than passed.
+    if (isMultipart(contentType) && bodyBytes && bodyBytes.byteLength > 0 && !model) {
+      return apiError(403, "Multipart body must carry exactly one model field.", "model_not_allowed");
+    }
     if (model && !isModelAllowed(model, allowedModels)) {
       return apiError(
         403,
