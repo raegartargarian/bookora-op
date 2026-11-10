@@ -146,6 +146,50 @@ export function isMultipart(contentType) {
  * ambiguous (upstream may read the other one), so it yields `null` and the
  * caller refuses it.
  */
+const MP_MAX_HEADER_LINE = 8192;
+
+/** `name`/`name*` values of one Content-Disposition value; null when unparseable. */
+function dispositionNames(value) {
+  const names = [];
+  let i = 0;
+  const n = value.length;
+  while (i < n) {
+    // one parameter: key [= value] up to an unquoted ';'
+    let j = i;
+    let inQuote = false;
+    let raw = '';
+    while (j < n) {
+      const c = value[j];
+      if (inQuote) {
+        if (c === '\\' && j + 1 < n) { raw += c + value[j + 1]; j += 2; continue; }
+        if (c === '"') inQuote = false;
+      } else if (c === '"') inQuote = true;
+      else if (c === ';') break;
+      raw += c;
+      j += 1;
+    }
+    if (inQuote) return null;
+    const eq = raw.indexOf('=');
+    if (eq >= 0) {
+      const key = raw.slice(0, eq).trim().toLowerCase();
+      let val = raw.slice(eq + 1).trim();
+      if (key === 'name' || key === 'name*') {
+        if (key === 'name*') {
+          const m = /^[^']*'[^']*'(.*)$/.exec(val);
+          if (!m) return null;
+          try { val = decodeURIComponent(m[1]); } catch { return null; }
+        } else if (val.startsWith('"')) {
+          if (val.length < 2 || !val.endsWith('"')) return null;
+          val = val.slice(1, -1).replace(/\\(.)/g, '$1');
+        }
+        names.push(val.trim().toLowerCase());
+      }
+    }
+    i = j + 1;
+  }
+  return names;
+}
+
 function extractMultipartModel(bodyBytes, contentType) {
   const m = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType || '');
   const boundary = m && (m[1] ?? m[2]);
@@ -154,16 +198,52 @@ function extractMultipartModel(bodyBytes, contentType) {
     ? new Uint8Array(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength)
     : new Uint8Array(bodyBytes);
   const text = new TextDecoder('latin1').decode(view);
-  const parts = text.split('--' + boundary);
+  const delim = '--' + boundary;
+  const nextDelim = '\r\n' + delim;
+  // Delimiters only count at the body start or right after CRLF; the
+  // preamble and everything after the closing `--B--` are ignored.
+  let pos = text.startsWith(delim) ? 0 : text.indexOf(nextDelim) + 2;
+  if (pos < 2 && !text.startsWith(delim)) return null;
   let found = null;
   let count = 0;
-  for (const part of parts.slice(1)) {
-    const sep = part.indexOf('\r\n\r\n');
-    if (sep < 0) continue;
-    const headers = part.slice(0, sep);
-    if (!/content-disposition:[^\r\n]*;\s*name="model"/i.test(headers)) continue;
-    count += 1;
-    found = part.slice(sep + 4).replace(/\r\n$/, '').trim();
+  for (;;) {
+    let p = pos + delim.length;
+    if (text.startsWith('--', p)) break; // closing delimiter
+    const eol = text.indexOf('\r\n', p);
+    if (eol < 0 || !/^[ \t]*$/.test(text.slice(p, Math.min(eol, p + 64)))) return null;
+    p = eol + 2;
+    let headers;
+    let bodyStart;
+    if (text.startsWith('\r\n', p)) {
+      headers = '';
+      bodyStart = p + 2;
+    } else {
+      const he = text.indexOf('\r\n\r\n', p);
+      if (he < 0) return null;
+      headers = text.slice(p, he);
+      bodyStart = he + 4;
+    }
+    const end = text.indexOf(nextDelim, bodyStart - 2 >= p ? bodyStart - 2 : bodyStart);
+    if (end < 0) return null; // no closing delimiter: refuse
+    let partNames = [];
+    if (headers) {
+      for (const line of headers.split('\r\n')) {
+        if (line.length > MP_MAX_HEADER_LINE) return null;
+        if (line[0] === ' ' || line[0] === '\t') return null; // folded header
+        const colon = line.indexOf(':');
+        if (colon < 0) return null;
+        if (line.slice(0, colon).trim().toLowerCase() !== 'content-disposition') continue;
+        const names = dispositionNames(line.slice(colon + 1));
+        if (!names) return null;
+        partNames = partNames.concat(names);
+      }
+    }
+    if (partNames.length > 1) return null; // which `name` wins is parser-specific
+    if (partNames[0] === 'model') {
+      count += 1;
+      found = text.slice(bodyStart, end).trim();
+    }
+    pos = end + 2;
   }
   return count === 1 && found ? found : null;
 }

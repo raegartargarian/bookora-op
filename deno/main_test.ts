@@ -905,3 +905,36 @@ Deno.test("the model allowlist applies to multipart bodies and forwards them unt
     stub.restore();
   }
 });
+
+Deno.test("extractModel resists multipart parsing tricks (fail closed on ambiguity)", () => {
+  const T = "multipart/form-data; boundary=B";
+  const x = (s: string) => extractModel(new TextEncoder().encode(s), T);
+  const part = (hdr: string, val: string) => `--B\r\n${hdr}\r\n\r\n${val}\r\n`;
+  const end = "--B--\r\n";
+  const cd = (n: string) => `Content-Disposition: form-data; ${n}`;
+  for (const n of ['name="model"', "name=model", 'name = "model"', "NAME=model", "name*=utf-8''model", 'name="MODEL"']) {
+    assertEquals(x(part(cd(n), "gpt-4o-transcribe") + end)?.toLowerCase(), "gpt-4o-transcribe", n);
+  }
+  const fake = '\r\nxx--B\r\nContent-Disposition: form-data; name="model"\r\n\r\ngpt-4o-transcribe';
+  assertEquals(
+    x(part(cd('name="file"; filename="a"'), "AUDIO" + fake) + part(cd("name=model"), "gpt-9-secret") + end),
+    "gpt-9-secret",
+  );
+  assertEquals(
+    x(part(cd("name=model"), "gpt-9-secret") + end + part(cd('name="model"'), "gpt-4o-transcribe")),
+    "gpt-9-secret",
+  );
+  assertEquals(x(part(cd('name="model"'), "gpt-4o-transcribe") + part(cd("name=model"), "gpt-9-secret") + end), null);
+  assertEquals(x(part(cd('name="model"; name="file"'), "gpt-4o-transcribe") + end), null);
+  assertEquals(x(part(cd('name="model"') + "\r\n ;x=1", "gpt-4o-transcribe") + end), null);
+  assertEquals(x(part(cd('name="model"'), "gpt-4o-transcribe")), null);
+  assertEquals(x('--B\nContent-Disposition: form-data; name="model"\n\ngpt-4o-transcribe\n--B--\n'), null);
+});
+
+Deno.test("multipart header scanning is linear on a pathological header line", () => {
+  const T = "multipart/form-data; boundary=B";
+  const evil = "content-disposition:;".repeat(50_000);
+  const t0 = performance.now();
+  assertEquals(extractModel(new TextEncoder().encode(`--B\r\n${evil}\r\n\r\nx\r\n--B--\r\n`), T), null);
+  if (performance.now() - t0 >= 200) throw new Error("too slow");
+});

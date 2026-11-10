@@ -649,3 +649,44 @@ test('the model allowlist applies to multipart bodies and forwards them untouche
     stub.restore();
   }
 });
+
+test('extractModel resists multipart parsing tricks (fail closed on ambiguity)', () => {
+  const T = 'multipart/form-data; boundary=B';
+  const x = (s) => extractModel(new TextEncoder().encode(s), T);
+  const part = (hdr, val) => `--B\r\n${hdr}\r\n\r\n${val}\r\n`;
+  const end = '--B--\r\n';
+  const cd = (n) => `Content-Disposition: form-data; ${n}`;
+  // name forms
+  for (const n of ['name="model"', 'name=model', 'name = "model"', 'NAME=model', "name*=utf-8''model", 'name="MODEL"']) {
+    assert.equal(x(part(cd(n), 'gpt-4o-transcribe') + end)?.toLowerCase(), 'gpt-4o-transcribe', n);
+  }
+  // fake part planted mid-line inside file bytes is not a part
+  const fake = '\r\nxx--B\r\nContent-Disposition: form-data; name="model"\r\n\r\ngpt-4o-transcribe';
+  assert.equal(x(part(cd('name="file"; filename="a"'), 'AUDIO' + fake) + part(cd('name=model'), 'gpt-9-secret') + end), 'gpt-9-secret');
+  // fake part in the epilogue is ignored
+  assert.equal(
+    x(part(cd('name=model'), 'gpt-9-secret') + end + part(cd('name="model"'), 'gpt-4o-transcribe')),
+    'gpt-9-secret',
+  );
+  // two real model parts, in any spelling, refuse
+  assert.equal(x(part(cd('name="model"'), 'gpt-4o-transcribe') + part(cd('name=model'), 'gpt-9-secret') + end), null);
+  // two name params in one header refuse
+  assert.equal(x(part(cd('name="model"; name="file"'), 'gpt-4o-transcribe') + end), null);
+  // folded header, missing closing delimiter, LF-only bodies refuse
+  assert.equal(x(part(cd('name="model"') + '\r\n ;x=1', 'gpt-4o-transcribe') + end), null);
+  assert.equal(x(part(cd('name="model"'), 'gpt-4o-transcribe')), null);
+  assert.equal(x('--B\nContent-Disposition: form-data; name="model"\n\ngpt-4o-transcribe\n--B--\n'), null);
+});
+
+test('multipart header scanning is linear on a pathological header line', async () => {
+  const T = 'multipart/form-data; boundary=B';
+  const evil = 'content-disposition:;'.repeat(50_000); // ~1 MiB
+  const t0 = performance.now();
+  const r = extractModel(new TextEncoder().encode(`--B\r\n${evil}\r\n\r\nx\r\n--B--\r\n`), T);
+  assert.equal(r, null);
+  assert.ok(performance.now() - t0 < 200, `took ${performance.now() - t0} ms`);
+  const t1 = performance.now();
+  const small = 'Content-Disposition: ;'.repeat(300); // under the cap, many params
+  extractModel(new TextEncoder().encode(`--B\r\n${small}\r\n\r\nx\r\n--B--\r\n`), T);
+  assert.ok(performance.now() - t1 < 200);
+});
