@@ -398,6 +398,20 @@ against the `model` query parameter, so it must admit the assistant's model (`gp
 `REALTIME_MAX_SECONDS` (default 1800) caps one session. Used by `backend/src/voice/`
 (`docs/VOICE.md`). Only `deno/main.ts` implements this route.
 
+## Web Push route (patient notifications)
+
+`POST /push?endpoint=<urlencoded subscription endpoint>` forwards the body to that endpoint,
+behind the same `x-proxy-secret`. The backend (`backend/src/patient-push/`) builds the finished
+request itself — VAPID `Authorization` and an RFC 8291 `aes128gcm` body only the patient's
+browser can decrypt — so the relay never sees plaintext. Only `TTL`, `Urgency`, `Topic`,
+`Content-Encoding`, `Content-Type`, `Authorization` and `Crypto-Key` are forwarded; the
+upstream status and (small) body come back verbatim, so the backend can drop a subscription on
+404/410. Refused: anything but POST (405), an endpoint that is not https on a real push service
+(`fcm.googleapis.com`, `*.push.apple.com`, `updates.push.services.mozilla.com`,
+`*.push.services.mozilla.com`, `*.notify.windows.com`; no port, no userinfo) → 400
+`invalid_endpoint`, a body over 8 KiB → 413. Redirects are never followed. Only `deno/main.ts`
+implements this route.
+
 ## Telegram route
 
 `POST /telegram/bot<token>/<method>` forwards to `https://api.telegram.org/bot<token>/<method>`,
