@@ -247,104 +247,6 @@ async function relayTelegram(request: Request, url: URL, env: EnvSource): Promis
 }
 
 /**
- * ── WEB PUSH (patient notifications) ─────────────────────────────────────────
- *
- * The VPS cannot reach the browsers' push services either, so the backend
- * encrypts each notification itself (RFC 8291 aes128gcm, VAPID-signed) and
- * hands the finished request here:
- *
- *   POST /push?endpoint=<urlencoded subscription endpoint>  ──▶  that endpoint
- *
- * Behind the same `x-proxy-secret`. The payload is ciphertext only the
- * patient's browser can open; this relay never sees plaintext. Narrow on
- * purpose so a leaked secret is not an open proxy: POST only, https only, the
- * endpoint's host must be a real push service (`PUSH_SERVICE_HOSTS`), redirects
- * are never followed, only the Web Push headers are forwarded, and the body is
- * capped at `PUSH_MAX_BODY_BYTES` (8 KiB — a push message is ≤ 4 KiB).
- */
-export const PUSH_SERVICE_HOSTS = [
-  "fcm.googleapis.com",
-  "*.push.apple.com",
-  "updates.push.services.mozilla.com",
-  "*.push.services.mozilla.com",
-  "*.notify.windows.com",
-];
-const PUSH_FORWARDED_HEADERS = [
-  "ttl",
-  "urgency",
-  "topic",
-  "content-encoding",
-  "content-type",
-  "authorization",
-  "crypto-key",
-];
-export const PUSH_MAX_BODY_BYTES = 8 * 1024;
-const PUSH_MAX_RESPONSE_BYTES = 16 * 1024;
-
-/** The subscription endpoint as a URL, or null unless it is https on a push service. */
-export function isPushEndpointAllowed(raw: string | null): URL | null {
-  if (!raw) return null;
-  let target: URL;
-  try {
-    target = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (target.protocol !== "https:" || target.username || target.password || target.port) {
-    return null;
-  }
-  const host = target.hostname.toLowerCase();
-  const ok = PUSH_SERVICE_HOSTS.some((entry) =>
-    entry.startsWith("*.") ? host.endsWith(entry.slice(1)) : host === entry
-  );
-  return ok ? target : null;
-}
-
-async function relayPush(request: Request, url: URL, env: EnvSource): Promise<Response> {
-  if (request.method !== "POST") {
-    return apiError(405, "Method not allowed.", "method_not_allowed");
-  }
-  const target = isPushEndpointAllowed(url.searchParams.get("endpoint"));
-  if (!target) {
-    return apiError(400, "endpoint must be an https push-service URL.", "invalid_endpoint");
-  }
-  const declared = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declared) && declared > PUSH_MAX_BODY_BYTES) {
-    return apiError(413, `Request body exceeds ${PUSH_MAX_BODY_BYTES} bytes.`, "payload_too_large");
-  }
-  const body = await request.arrayBuffer();
-  if (body.byteLength > PUSH_MAX_BODY_BYTES) {
-    return apiError(413, `Request body exceeds ${PUSH_MAX_BODY_BYTES} bytes.`, "payload_too_large");
-  }
-  const headers = new Headers();
-  for (const name of PUSH_FORWARDED_HEADERS) {
-    const value = request.headers.get(name);
-    if (value !== null) headers.set(name, value);
-  }
-
-  const timeoutMs = positiveInt(env.get("UPSTREAM_TIMEOUT_MS"), DEFAULT_TIMEOUT_MS);
-  try {
-    const upstream = await fetch(target.href, {
-      method: "POST",
-      headers,
-      body: body.byteLength > 0 ? body : undefined,
-      redirect: "manual",
-      signal: AbortSignal.timeout(Math.min(timeoutMs, 30_000)),
-    });
-    const answer = await upstream.arrayBuffer();
-    return new Response(answer.slice(0, PUSH_MAX_RESPONSE_BYTES), {
-      status: upstream.status,
-      headers: {
-        "content-type": upstream.headers.get("content-type") ?? "text/plain",
-        "cache-control": "no-store",
-      },
-    });
-  } catch (err) {
-    return apiError(502, `Push upstream failed: ${(err as Error).message}`, "upstream_unreachable");
-  }
-}
-
-/**
  * ── REALTIME (phone assistant) ───────────────────────────────────────────────
  *
  * The phone assistant (`backend/src/voice/`) streams a live call to the
@@ -793,9 +695,6 @@ export async function handleRequest(
   }
   if (url.pathname === "/fetch") {
     return relayFetch(request, url, env);
-  }
-  if (url.pathname === "/push") {
-    return relayPush(request, url, env);
   }
 
   const upstreamPath = resolveUpstreamPath(url.pathname);

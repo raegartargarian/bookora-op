@@ -15,9 +15,7 @@ import {
   handleRequest,
   isFetchTargetAllowed,
   isModelAllowed,
-  isPushEndpointAllowed,
   parseAllowedModels,
-  PUSH_MAX_BODY_BYTES,
   type RealtimeDeps,
   type RelaySocket,
   resolveTelegramPath,
@@ -728,108 +726,6 @@ Deno.test("/fetch needs the secret, refuses POST and bad URLs, and passes the bo
     assertEquals(await ok.text(), "<rss/>");
     assertEquals(ok.headers.get("content-type"), "application/rss+xml");
     assertEquals(stub.captured[0].url, "https://www.allure.com/feed/rss");
-  } finally {
-    stub.restore();
-  }
-});
-
-// --- web push relay ------------------------------------------------------------
-
-Deno.test("isPushEndpointAllowed admits only https push services", () => {
-  assert(isPushEndpointAllowed("https://fcm.googleapis.com/fcm/send/abc"));
-  assert(isPushEndpointAllowed("https://web.push.apple.com/QOx"));
-  assert(isPushEndpointAllowed("https://updates.push.services.mozilla.com/wpush/v2/x"));
-  assert(isPushEndpointAllowed("https://wns2-db5p.notify.windows.com/w/?token=x"));
-  assertEquals(isPushEndpointAllowed("http://fcm.googleapis.com/fcm/send/abc"), null);
-  assertEquals(isPushEndpointAllowed("https://fcm.googleapis.com:8443/x"), null);
-  assertEquals(isPushEndpointAllowed("https://evil.com/fcm.googleapis.com"), null);
-  assertEquals(isPushEndpointAllowed("https://fcm.googleapis.com.evil.com/x"), null);
-  assertEquals(isPushEndpointAllowed("https://push.apple.com.evil.com/x"), null);
-  assertEquals(isPushEndpointAllowed("https://notpush.apple.com/x"), null);
-  assertEquals(isPushEndpointAllowed("https://u:p@fcm.googleapis.com/x"), null);
-  assertEquals(isPushEndpointAllowed("https://127.0.0.1/x"), null);
-  assertEquals(isPushEndpointAllowed(null), null);
-  assertEquals(isPushEndpointAllowed("nope"), null);
-});
-
-Deno.test("/push needs the secret, POST, an allowed endpoint and a small body", async () => {
-  const stub = stubFetch(() => new Response("", { status: 201 }));
-  const endpoint = "https://fcm.googleapis.com/fcm/send/abc";
-  const q = "/push?endpoint=" + encodeURIComponent(endpoint);
-  try {
-    const noSecret = await handleRequest(
-      new Request("https://p.example" + q, { method: "POST", body: "x" }),
-      env({ PROXY_SECRET: SECRET }),
-    );
-    assertEquals(noSecret.status, 403);
-
-    const get = await handleRequest(
-      new Request("https://p.example" + q, { headers: { "x-proxy-secret": SECRET } }),
-      env({ PROXY_SECRET: SECRET }),
-    );
-    assertEquals(get.status, 405);
-
-    const bad = await handleRequest(
-      new Request(
-        "https://p.example/push?endpoint=" + encodeURIComponent("https://evil.com/x"),
-        { method: "POST", headers: { "x-proxy-secret": SECRET }, body: "x" },
-      ),
-      env({ PROXY_SECRET: SECRET }),
-    );
-    assertEquals(bad.status, 400);
-
-    const big = await handleRequest(
-      new Request("https://p.example" + q, {
-        method: "POST",
-        headers: { "x-proxy-secret": SECRET },
-        body: new Uint8Array(PUSH_MAX_BODY_BYTES + 1),
-      }),
-      env({ PROXY_SECRET: SECRET }),
-    );
-    assertEquals(big.status, 413);
-    assertEquals(stub.captured.length, 0);
-  } finally {
-    stub.restore();
-  }
-});
-
-Deno.test("/push forwards only the Web Push headers and never follows redirects", async () => {
-  const stub = stubFetch(() => new Response("gone", { status: 410 }));
-  const endpoint = "https://web.push.apple.com/QOx?x=1";
-  try {
-    const res = await handleRequest(
-      new Request("https://p.example/push?endpoint=" + encodeURIComponent(endpoint), {
-        method: "POST",
-        headers: {
-          "x-proxy-secret": SECRET,
-          "ttl": "86400",
-          "urgency": "normal",
-          "topic": "booking",
-          "content-encoding": "aes128gcm",
-          "content-type": "application/octet-stream",
-          "authorization": "vapid t=abc, k=def",
-          "cookie": "leak=1",
-          "x-forwarded-for": "1.2.3.4",
-        },
-        body: new Uint8Array([1, 2, 3]),
-      }),
-      env({ PROXY_SECRET: SECRET }),
-    );
-    assertEquals(res.status, 410);
-    assertEquals(await res.text(), "gone");
-    assertEquals(stub.captured.length, 1);
-    const sent = stub.captured[0];
-    assertEquals(sent.url, endpoint);
-    assertEquals(sent.init.method, "POST");
-    assertEquals(sent.init.redirect, "manual");
-    const headers = new Headers(sent.init.headers);
-    assertEquals(headers.get("authorization"), "vapid t=abc, k=def");
-    assertEquals(headers.get("ttl"), "86400");
-    assertEquals(headers.get("content-encoding"), "aes128gcm");
-    assertEquals(headers.get("cookie"), null);
-    assertEquals(headers.get("x-forwarded-for"), null);
-    assertEquals(headers.get("x-proxy-secret"), null);
-    assertEquals(new Uint8Array(sent.init.body as ArrayBuffer), new Uint8Array([1, 2, 3]));
   } finally {
     stub.restore();
   }
