@@ -197,6 +197,152 @@ async function relayFetch(request: Request, url: URL, env: EnvSource): Promise<R
   }
 }
 
+/**
+ * ── ZERNIO ───────────────────────────────────────────────────────────────────
+ *
+ * Instagram DMs ride Zernio (zernio.com), which the VPS cannot reach either:
+ *
+ *   <METHOD> /zernio/api/v1/<path>  ──▶  https://zernio.com/api/v1/<path>
+ *
+ * Behind the same `x-proxy-secret`, and narrower than `/v1/*`: only the
+ * method + path pairs the backend calls are forwarded (`ZERNIO_PATHS`), so a
+ * leaked secret cannot publish posts or touch anything else in the Zernio team.
+ * Only `authorization`, `content-type` and `idempotency-key` go upstream (no
+ * cookie, no forwarded-for). Bookora's Zernio key travels in `Authorization`
+ * from the backend and is never stored here — the OpenAI key's stance. The
+ * OpenAI model allowlist does not apply. Redirects are passed back, never
+ * followed (an attachment answer may be a 302 to Meta's CDN, which the backend
+ * then fetches through `/fetch`). Body cap: `ZERNIO_MAX_BODY_BYTES` (default
+ * 2 MiB), checked on the declared length and on the bytes read.
+ */
+const ZERNIO_ORIGIN = "https://zernio.com";
+const DEFAULT_ZERNIO_MAX_BODY_BYTES = 2 * 1024 * 1024;
+/** One id segment: letters, digits, `_`, `-`, and an encoded `+` / `=` (base64 message ids). */
+const ZID = "(?:[A-Za-z0-9_-]|%2[Bb]|%3[Dd]){1,256}";
+
+export const ZERNIO_PATHS: ReadonlyArray<{ methods: readonly string[]; pattern: RegExp }> = [
+  { methods: ["GET", "POST"], pattern: /^\/profiles$/ },
+  { methods: ["GET"], pattern: /^\/connect\/instagram$/ },
+  { methods: ["GET"], pattern: /^\/accounts$/ },
+  { methods: ["DELETE"], pattern: new RegExp(`^/accounts/${ZID}$`) },
+  { methods: ["GET"], pattern: /^\/inbox\/conversations$/ },
+  { methods: ["GET", "POST"], pattern: new RegExp(`^/inbox/conversations/${ZID}/messages$`) },
+  {
+    methods: ["GET"],
+    pattern: new RegExp(`^/inbox/conversations/${ZID}/messages/${ZID}/attachments/\\d{1,2}$`),
+  },
+  // Public reply to a comment, and the one private reply (DM) a comment allows.
+  { methods: ["POST"], pattern: new RegExp(`^/inbox/comments/${ZID}$`) },
+  { methods: ["POST"], pattern: new RegExp(`^/inbox/comments/${ZID}/${ZID}/private-reply$`) },
+  { methods: ["GET", "POST", "PUT", "DELETE"], pattern: /^\/webhooks\/settings$/ },
+  { methods: ["GET", "PUT"], pattern: /^\/content-retention$/ },
+];
+
+/** `/zernio/api/v1/<path>` → `/api/v1/<path>`, or null when the pair is not allowlisted. */
+export function resolveZernioPath(method: string, pathname: string): string | null {
+  const prefix = "/zernio/api/v1/";
+  if (!pathname.startsWith(prefix)) return null;
+  const rest = pathname.slice(prefix.length - 1);
+  // Never a dot segment or an encoded slash/dot, whatever a pattern would say.
+  if (/(^|\/)\.\.?(\/|$)/.test(rest) || /%2[Ff]|%2[Ee]|%5[Cc]|\\/.test(rest)) return null;
+  const upper = method.toUpperCase();
+  const allowed = ZERNIO_PATHS.some((p) => p.methods.includes(upper) && p.pattern.test(rest));
+  return allowed ? `/api/v1${rest}` : null;
+}
+
+const ZERNIO_FORWARDED_HEADERS = ["authorization", "content-type", "idempotency-key"];
+const ZERNIO_RETURNED_HEADERS = [
+  "content-type",
+  "retry-after",
+  "location",
+  "x-ratelimit-limit",
+  "x-ratelimit-remaining",
+  "x-ratelimit-reset",
+  "idempotent-replayed",
+];
+
+/** Read a request body, refusing past `max` bytes as they arrive. */
+async function readCapped(request: Request, max: number): Promise<ArrayBuffer | "too_large"> {
+  if (!request.body) return new ArrayBuffer(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      return "too_large";
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out.buffer;
+}
+
+async function relayZernio(request: Request, url: URL, env: EnvSource): Promise<Response> {
+  const upstreamPath = resolveZernioPath(request.method, url.pathname);
+  if (!upstreamPath) {
+    return apiError(404, "Not an allowed Zernio API call.", "unknown_path");
+  }
+  if (!request.headers.get("authorization")) {
+    return apiError(
+      401,
+      "Missing Authorization header. This proxy stores no API key; the caller must send it.",
+      "missing_authorization",
+      "invalid_request_error",
+    );
+  }
+  const maxBodyBytes = positiveInt(env.get("ZERNIO_MAX_BODY_BYTES"), DEFAULT_ZERNIO_MAX_BODY_BYTES);
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > maxBodyBytes) {
+    return apiError(413, `Request body exceeds ${maxBodyBytes} bytes.`, "payload_too_large");
+  }
+  let body: ArrayBuffer | null = null;
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    const read = await readCapped(request, maxBodyBytes);
+    if (read === "too_large") {
+      return apiError(413, `Request body exceeds ${maxBodyBytes} bytes.`, "payload_too_large");
+    }
+    body = read;
+  }
+  const headers = new Headers();
+  for (const name of ZERNIO_FORWARDED_HEADERS) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const timeoutMs = positiveInt(env.get("UPSTREAM_TIMEOUT_MS"), DEFAULT_TIMEOUT_MS);
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${ZERNIO_ORIGIN}${upstreamPath}${url.search}`, {
+      method: request.method,
+      headers,
+      body: body && body.byteLength > 0 ? body : undefined,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const timedOut = (err as Error).name === "TimeoutError";
+    return apiError(
+      timedOut ? 504 : 502,
+      timedOut ? `Zernio did not respond within ${timeoutMs}ms.` : "Zernio upstream failed.",
+      timedOut ? "upstream_timeout" : "upstream_unreachable",
+    );
+  }
+  const out = new Headers({ "cache-control": "no-store" });
+  for (const name of ZERNIO_RETURNED_HEADERS) {
+    const value = upstream.headers.get(name);
+    if (value) out.set(name, value);
+  }
+  return new Response(upstream.body, { status: upstream.status, headers: out });
+}
+
 async function relayTelegram(request: Request, url: URL, env: EnvSource): Promise<Response> {
   const upstreamPath = resolveTelegramPath(url.pathname);
   if (!upstreamPath) {
@@ -526,7 +672,11 @@ function dispositionNames(value: string): string[] | null {
     while (j < n) {
       const c = value[j];
       if (inQuote) {
-        if (c === "\\" && j + 1 < n) { raw += c + value[j + 1]; j += 2; continue; }
+        if (c === "\\" && j + 1 < n) {
+          raw += c + value[j + 1];
+          j += 2;
+          continue;
+        }
         if (c === '"') inQuote = false;
       } else if (c === '"') inQuote = true;
       else if (c === ";") break;
@@ -542,7 +692,11 @@ function dispositionNames(value: string): string[] | null {
         if (key === "name*") {
           const m = /^[^']*'[^']*'(.*)$/.exec(val);
           if (!m) return null;
-          try { val = decodeURIComponent(m[1]); } catch { return null; }
+          try {
+            val = decodeURIComponent(m[1]);
+          } catch {
+            return null;
+          }
         } else if (val.startsWith('"')) {
           if (val.length < 2 || !val.endsWith('"')) return null;
           val = val.slice(1, -1).replace(/\\(.)/g, "$1");
@@ -693,6 +847,10 @@ export async function handleRequest(
   if (url.pathname.startsWith("/telegram/")) {
     return relayTelegram(request, url, env);
   }
+  // Before the `/v1/` fall-through: `/zernio/api/v1/…` contains `/v1/` too.
+  if (url.pathname.startsWith("/zernio/")) {
+    return relayZernio(request, url, env);
+  }
   if (url.pathname === "/fetch") {
     return relayFetch(request, url, env);
   }
@@ -736,7 +894,11 @@ export async function handleRequest(
     // A multipart body is never "no model": the field is the only thing
     // naming it, so a missing/ambiguous one is refused rather than passed.
     if (isMultipart(contentType) && bodyBytes && bodyBytes.byteLength > 0 && !model) {
-      return apiError(403, "Multipart body must carry exactly one model field.", "model_not_allowed");
+      return apiError(
+        403,
+        "Multipart body must carry exactly one model field.",
+        "model_not_allowed",
+      );
     }
     if (model && !isModelAllowed(model, allowedModels)) {
       return apiError(

@@ -20,7 +20,9 @@ import {
   type RelaySocket,
   resolveTelegramPath,
   resolveUpstreamPath,
+  resolveZernioPath,
   safeEqual,
+  ZERNIO_PATHS,
 } from "./main.ts";
 
 const SECRET = "s3cret-value";
@@ -859,7 +861,9 @@ Deno.test("realtime never forwards a reserved close code", async () => {
 function multipart(fields: [string, string, boolean?][], boundary = "xBOUNDARYx", quoted = false) {
   const body = fields
     .map(([name, value, file]) =>
-      `--${boundary}\r\nContent-Disposition: form-data; name="${name}"${file ? '; filename="a.webm"' : ""}\r\n\r\n${value}\r\n`
+      `--${boundary}\r\nContent-Disposition: form-data; name="${name}"${
+        file ? '; filename="a.webm"' : ""
+      }\r\n\r\n${value}\r\n`
     )
     .join("") + `--${boundary}--\r\n`;
   return { body, type: `multipart/form-data; boundary=${quoted ? `"${boundary}"` : boundary}` };
@@ -868,7 +872,11 @@ function multipart(fields: [string, string, boolean?][], boundary = "xBOUNDARYx"
 Deno.test("extractModel reads the model part of a multipart body", () => {
   const enc = new TextEncoder();
   for (const quoted of [false, true]) {
-    const { body, type } = multipart([["file", "AUDIO", true], ["model", "gpt-4o-transcribe"]], "b-1", quoted);
+    const { body, type } = multipart(
+      [["file", "AUDIO", true], ["model", "gpt-4o-transcribe"]],
+      "b-1",
+      quoted,
+    );
     assertEquals(extractModel(enc.encode(body), type), "gpt-4o-transcribe");
   }
   const none = multipart([["file", "AUDIO", true], ["language", "fa"]]);
@@ -889,14 +897,20 @@ Deno.test("the model allowlist applies to multipart bodies and forwards them unt
   };
   const stub = stubFetch(okJson);
   try {
-    const ok = await handleRequest(send([["file", "AUDIO", true], ["model", "gpt-4o-transcribe"]]), vars);
+    const ok = await handleRequest(
+      send([["file", "AUDIO", true], ["model", "gpt-4o-transcribe"]]),
+      vars,
+    );
     assertEquals(ok.status, 200);
     assertEquals(stub.captured.length, 1);
     assertEquals(
       new TextDecoder().decode(stub.captured[0].init.body as Uint8Array),
       multipart([["file", "AUDIO", true], ["model", "gpt-4o-transcribe"]]).body,
     );
-    const bad = await handleRequest(send([["file", "AUDIO", true], ["model", "gpt-9-secret"]]), vars);
+    const bad = await handleRequest(
+      send([["file", "AUDIO", true], ["model", "gpt-9-secret"]]),
+      vars,
+    );
     assertEquals(bad.status, 403);
     const missing = await handleRequest(send([["file", "AUDIO", true]]), vars);
     assertEquals(missing.status, 403);
@@ -912,29 +926,321 @@ Deno.test("extractModel resists multipart parsing tricks (fail closed on ambigui
   const part = (hdr: string, val: string) => `--B\r\n${hdr}\r\n\r\n${val}\r\n`;
   const end = "--B--\r\n";
   const cd = (n: string) => `Content-Disposition: form-data; ${n}`;
-  for (const n of ['name="model"', "name=model", 'name = "model"', "NAME=model", "name*=utf-8''model", 'name="MODEL"']) {
+  for (
+    const n of [
+      'name="model"',
+      "name=model",
+      'name = "model"',
+      "NAME=model",
+      "name*=utf-8''model",
+      'name="MODEL"',
+    ]
+  ) {
     assertEquals(x(part(cd(n), "gpt-4o-transcribe") + end)?.toLowerCase(), "gpt-4o-transcribe", n);
   }
   const fake = '\r\nxx--B\r\nContent-Disposition: form-data; name="model"\r\n\r\ngpt-4o-transcribe';
   assertEquals(
-    x(part(cd('name="file"; filename="a"'), "AUDIO" + fake) + part(cd("name=model"), "gpt-9-secret") + end),
+    x(
+      part(cd('name="file"; filename="a"'), "AUDIO" + fake) +
+        part(cd("name=model"), "gpt-9-secret") + end,
+    ),
     "gpt-9-secret",
   );
   assertEquals(
     x(part(cd("name=model"), "gpt-9-secret") + end + part(cd('name="model"'), "gpt-4o-transcribe")),
     "gpt-9-secret",
   );
-  assertEquals(x(part(cd('name="model"'), "gpt-4o-transcribe") + part(cd("name=model"), "gpt-9-secret") + end), null);
+  assertEquals(
+    x(part(cd('name="model"'), "gpt-4o-transcribe") + part(cd("name=model"), "gpt-9-secret") + end),
+    null,
+  );
   assertEquals(x(part(cd('name="model"; name="file"'), "gpt-4o-transcribe") + end), null);
   assertEquals(x(part(cd('name="model"') + "\r\n ;x=1", "gpt-4o-transcribe") + end), null);
   assertEquals(x(part(cd('name="model"'), "gpt-4o-transcribe")), null);
-  assertEquals(x('--B\nContent-Disposition: form-data; name="model"\n\ngpt-4o-transcribe\n--B--\n'), null);
+  assertEquals(
+    x('--B\nContent-Disposition: form-data; name="model"\n\ngpt-4o-transcribe\n--B--\n'),
+    null,
+  );
 });
 
 Deno.test("multipart header scanning is linear on a pathological header line", () => {
   const T = "multipart/form-data; boundary=B";
   const evil = "content-disposition:;".repeat(50_000);
   const t0 = performance.now();
-  assertEquals(extractModel(new TextEncoder().encode(`--B\r\n${evil}\r\n\r\nx\r\n--B--\r\n`), T), null);
+  assertEquals(
+    extractModel(new TextEncoder().encode(`--B\r\n${evil}\r\n\r\nx\r\n--B--\r\n`), T),
+    null,
+  );
   if (performance.now() - t0 >= 200) throw new Error("too slow");
+});
+
+// --- zernio ----------------------------------------------------------------
+
+function zernio(
+  method: string,
+  path: string,
+  init: { headers?: Record<string, string>; body?: BodyInit } = {},
+) {
+  return new Request(`https://ai.bookora.net${path}`, {
+    method,
+    headers: { authorization: "Bearer zk-test", ...(init.headers ?? {}) },
+    body: init.body,
+  });
+}
+
+Deno.test("resolveZernioPath admits only allowlisted method+path pairs", () => {
+  assertEquals(
+    resolveZernioPath("GET", "/zernio/api/v1/inbox/conversations"),
+    "/api/v1/inbox/conversations",
+  );
+  assertEquals(
+    resolveZernioPath("POST", "/zernio/api/v1/inbox/conversations/c_1/messages"),
+    "/api/v1/inbox/conversations/c_1/messages",
+  );
+  assertEquals(
+    resolveZernioPath("GET", "/zernio/api/v1/inbox/conversations/c_1/messages/m_1/attachments/0"),
+    "/api/v1/inbox/conversations/c_1/messages/m_1/attachments/0",
+  );
+  assertEquals(resolveZernioPath("DELETE", "/zernio/api/v1/inbox/conversations"), null);
+  assertEquals(resolveZernioPath("GET", "/zernio/api/v1/users"), null);
+  assertEquals(resolveZernioPath("GET", "/zernio/api/v1/inbox/../profiles"), null);
+  assertEquals(resolveZernioPath("GET", "/zernio/api/v1/inbox/conversations%2F..%2Fx"), null);
+  assertEquals(resolveZernioPath("GET", "/zernio/v1/profiles"), null);
+});
+
+Deno.test("resolveZernioPath covers every call the backend makes, and nothing that publishes", () => {
+  const ok: Array<[string, string]> = [
+    ["GET", "/profiles"],
+    ["POST", "/profiles"],
+    ["GET", "/connect/instagram"],
+    ["GET", "/accounts"],
+    ["DELETE", "/accounts/6b00ab1c8e219b00fcaf6371"],
+    ["GET", "/inbox/conversations/17841400000000001/messages"],
+    ["POST", "/inbox/comments/17900000000000001"],
+    ["POST", "/inbox/comments/17900000000000001/17800000000000001/private-reply"],
+    ["GET", "/webhooks/settings"],
+    ["POST", "/webhooks/settings"],
+    ["PUT", "/webhooks/settings"],
+    ["DELETE", "/webhooks/settings"],
+    ["GET", "/content-retention"],
+    ["PUT", "/content-retention"],
+  ];
+  for (const [method, path] of ok) {
+    assertEquals(resolveZernioPath(method, `/zernio/api/v1${path}`), `/api/v1${path}`, path);
+  }
+  const refused: Array<[string, string]> = [
+    ["POST", "/posts"],
+    ["DELETE", "/profiles"],
+    ["PUT", "/accounts/a1"],
+    ["DELETE", "/inbox/comments/p1"],
+    ["POST", "/connect/instagram"],
+    ["GET", "/inbox/conversations/a/b/messages"],
+    ["GET", "/inbox/conversations/c/messages/m/attachments/100"],
+    ["GET", "/inbox/conversations/%2e%2e/messages"],
+    ["GET", "/inbox/conversations//messages"],
+  ];
+  for (const [method, path] of refused) {
+    assertEquals(resolveZernioPath(method, `/zernio/api/v1${path}`), null, `${method} ${path}`);
+  }
+  // A long Instagram message id (base64, maybe padded) is one valid segment.
+  const mid = "aWdfZAG1" + "x".repeat(150) + "%3D%3D";
+  assertEquals(
+    resolveZernioPath("GET", `/zernio/api/v1/inbox/conversations/c/messages/${mid}/attachments/1`),
+    `/api/v1/inbox/conversations/c/messages/${mid}/attachments/1`,
+  );
+  assert(ZERNIO_PATHS.length > 0);
+});
+
+Deno.test("zernio route needs the proxy secret", async () => {
+  const stub = stubFetch(okJson);
+  try {
+    const res = await handleRequest(
+      zernio("GET", "/zernio/api/v1/inbox/conversations"),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 403);
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("zernio route forwards only authorization, content-type and idempotency-key", async () => {
+  const stub = stubFetch(okJson);
+  try {
+    const res = await handleRequest(
+      zernio("POST", "/zernio/api/v1/inbox/conversations/c1/messages?accountId=a&limit=100", {
+        headers: {
+          "x-proxy-secret": SECRET,
+          "content-type": "application/json",
+          "idempotency-key": "staff-1",
+          cookie: "sid=1",
+          "x-forwarded-for": "1.2.3.4",
+          "user-agent": "bookora",
+        },
+        body: JSON.stringify({ accountId: "a", message: "hi" }),
+      }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 200);
+    assertEquals(stub.captured.length, 1);
+    assertEquals(
+      stub.captured[0].url,
+      "https://zernio.com/api/v1/inbox/conversations/c1/messages?accountId=a&limit=100",
+    );
+    const sent = new Headers(stub.captured[0].init.headers);
+    assertEquals([...sent.keys()].sort(), ["authorization", "content-type", "idempotency-key"]);
+    assertEquals(sent.get("authorization"), "Bearer zk-test");
+    assertEquals(stub.captured[0].init.redirect, "manual");
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("zernio route refuses a missing Authorization with 401", async () => {
+  const stub = stubFetch(okJson);
+  try {
+    const res = await handleRequest(
+      new Request("https://ai.bookora.net/zernio/api/v1/accounts", {
+        headers: { "x-proxy-secret": SECRET },
+      }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 401);
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("zernio route refuses a path or method off the allowlist with 404", async () => {
+  const stub = stubFetch(okJson);
+  try {
+    const res = await handleRequest(
+      zernio("POST", "/zernio/api/v1/posts", { headers: { "x-proxy-secret": SECRET } }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 404);
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("zernio route caps the body at 2 MiB", async () => {
+  const stub = stubFetch(okJson);
+  try {
+    const res = await handleRequest(
+      zernio("POST", "/zernio/api/v1/inbox/conversations/c1/messages", {
+        headers: { "x-proxy-secret": SECRET, "content-type": "application/json" },
+        body: new Uint8Array(2_097_153),
+      }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 413);
+    assertEquals((await res.json()).error.code, "payload_too_large");
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("zernio route counts the bytes read, not only the declared length", async () => {
+  const stub = stubFetch(okJson);
+  try {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1_500_000));
+        controller.enqueue(new Uint8Array(1_500_000));
+        controller.close();
+      },
+    });
+    const res = await handleRequest(
+      new Request("https://ai.bookora.net/zernio/api/v1/inbox/conversations/c1/messages", {
+        method: "POST",
+        headers: { "x-proxy-secret": SECRET, authorization: "Bearer zk-test" },
+        body: stream,
+      }),
+      env({ PROXY_SECRET: SECRET, ZERNIO_MAX_BODY_BYTES: "2097152" }),
+    );
+    assertEquals(res.status, 413);
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("zernio route passes status, content-type and retry-after back", async () => {
+  const stub = stubFetch(() =>
+    new Response(JSON.stringify({ error: "Rate limit exceeded." }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "30", "set-cookie": "x=1" },
+    })
+  );
+  try {
+    const res = await handleRequest(
+      zernio("GET", "/zernio/api/v1/inbox/conversations?accountId=a", {
+        headers: { "x-proxy-secret": SECRET },
+      }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 429);
+    assertEquals(res.headers.get("retry-after"), "30");
+    assertEquals(res.headers.get("content-type"), "application/json");
+    assertEquals(res.headers.get("cache-control"), "no-store");
+    assertEquals(res.headers.get("set-cookie"), null);
+    assertEquals((await res.json()).error, "Rate limit exceeded.");
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("zernio route does not apply the OpenAI model allowlist", async () => {
+  const stub = stubFetch(okJson);
+  try {
+    const res = await handleRequest(
+      zernio("POST", "/zernio/api/v1/profiles", {
+        headers: { "x-proxy-secret": SECRET, "content-type": "application/json" },
+        body: JSON.stringify({ model: "x", name: "bookora-c1" }),
+      }),
+      env({ PROXY_SECRET: SECRET, ALLOWED_MODELS: "gpt-5*" }),
+    );
+    assertEquals(res.status, 200);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("zernio route passes a 3xx through without following it", async () => {
+  const stub = stubFetch(() =>
+    new Response(null, { status: 302, headers: { location: "https://lookaside.fbsbx.com/x" } })
+  );
+  try {
+    const res = await handleRequest(
+      zernio("GET", "/zernio/api/v1/inbox/conversations/c/messages/m/attachments/0?accountId=a", {
+        headers: { "x-proxy-secret": SECRET },
+      }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 302);
+    assertEquals(res.headers.get("location"), "https://lookaside.fbsbx.com/x");
+    assertEquals(stub.captured.length, 1);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("an unreachable zernio upstream becomes a 502", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (() => Promise.reject(new Error("connection refused"))) as typeof fetch;
+  try {
+    const res = await handleRequest(
+      zernio("GET", "/zernio/api/v1/accounts", { headers: { "x-proxy-secret": SECRET } }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 502);
+    assertEquals((await res.json()).error.code, "upstream_unreachable");
+  } finally {
+    globalThis.fetch = original;
+  }
 });

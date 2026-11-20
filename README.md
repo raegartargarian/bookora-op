@@ -405,3 +405,37 @@ behind the same `x-proxy-secret` guard. Only `getMe`, `getChat`, `sendMessage`, 
 `sendPoll` and `editMessageReplyMarkup` are forwarded; anything else is a 404. Uploads are capped by `TELEGRAM_MAX_BODY_BYTES`
 (default 10 MiB). The bot token is sent by the backend and never stored here. Only
 `deno/main.ts` implements this route — the Netlify and Worker variants do not.
+
+## Zernio route (Instagram DMs)
+
+`<METHOD> /zernio/api/v1/<path>` forwards to `https://zernio.com/api/v1/<path>` (Instagram DMs,
+`backend/src/instagram/provider/zernio/`), behind the same `x-proxy-secret` guard. Only the
+method + path pairs the backend calls are forwarded (`ZERNIO_PATHS` in `deno/main.ts`): profiles,
+the Instagram connect URL, accounts (list, disconnect), inbox conversations and messages (list,
+send), message attachments, the two comment replies, webhook settings and content retention.
+Anything else — publishing a post, any other Zernio surface — is a 404, so a leaked secret cannot
+turn this into a general Zernio relay.
+
+- Only `authorization`, `content-type` and `idempotency-key` go upstream. Bookora's Zernio key
+  travels in `Authorization` from the backend on every call and is **never stored here**.
+- The OpenAI `ALLOWED_MODELS` check does not apply.
+- Redirects are passed back, never followed. Meta's CDN (attachments) is fetched by the backend
+  through `/fetch`, so **if the deployed relay sets `FETCH_ALLOWED_HOSTS`, it must also list
+  `*.cdninstagram.com,*.fbcdn.net,lookaside.fbsbx.com`**.
+- `ZERNIO_MAX_BODY_BYTES` (optional, default `2097152`) caps a request body, checked on the
+  declared length and on the bytes read (413 `payload_too_large`).
+- Status, `content-type`, `retry-after`, `location` and the `x-ratelimit-*` headers come back;
+  nothing else (no cookies).
+
+Only `deno/main.ts` implements this route — the Netlify and Worker variants do not.
+
+### Zernio release steps (the owner, at the batch release — never during development)
+
+1. `git subtree push --prefix=openai-proxy proxy main`, then from `openai-proxy/deno`:
+   `deno deploy --org raegartargarian --app bookora-op --prod --json --non-interactive`.
+2. `deno deploy env list --org raegartargarian --app bookora-op`: if `FETCH_ALLOWED_HOSTS` is set,
+   add `*.cdninstagram.com,*.fbcdn.net,lookaside.fbsbx.com` to it, then redeploy (step 1's deploy).
+3. Verify: `curl -s -o /dev/null -w '%{http_code}' -H "x-proxy-secret: …" -H "authorization: Bearer x" https://bookora-op.raegartargarian.deno.net/zernio/api/v1/users`
+   → `404`; `/zernio/api/v1/profiles` with the real Zernio key → `200`.
+4. Console «اینستاگرام (Zernio)»: set the key, generate the webhook secret, «ثبت وب‌هوک», then
+   «آزمایش اتصال» → ok.
