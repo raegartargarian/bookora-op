@@ -205,8 +205,11 @@ async function relayFetch(request: Request, url: URL, env: EnvSource): Promise<R
  *   <METHOD> /zernio/api/v1/<path>  ──▶  https://zernio.com/api/v1/<path>
  *
  * Behind the same `x-proxy-secret`, and narrower than `/v1/*`: only the
- * method + path pairs the backend calls are forwarded (`ZERNIO_PATHS`), so a
- * leaked secret cannot publish posts or touch anything else in the Zernio team.
+ * method + path pairs the backend calls are forwarded (`ZERNIO_PATHS`) — DMs,
+ * comments, publishing a post NOW, reading a post, the publishing quota and
+ * analytics. Nothing can be scheduled or deleted at the provider through this
+ * route, and the Zernio key is never stored here: a leaked proxy secret alone
+ * can do nothing.
  * Only `authorization`, `content-type` and `idempotency-key` go upstream (no
  * cookie, no forwarded-for). Bookora's Zernio key travels in `Authorization`
  * from the backend and is never stored here — the OpenAI key's stance. The
@@ -236,6 +239,21 @@ export const ZERNIO_PATHS: ReadonlyArray<{ methods: readonly string[]; pattern: 
   { methods: ["POST"], pattern: new RegExp(`^/inbox/comments/${ZID}/${ZID}/private-reply$`) },
   { methods: ["GET", "POST", "PUT", "DELETE"], pattern: /^\/webhooks\/settings$/ },
   { methods: ["GET", "PUT"], pattern: /^\/content-retention$/ },
+  // Publishing: a post NOW (create, find by externalId), reading one, the media
+  // presign (the upload itself goes straight to the storage host, not here),
+  // the publishing quota. No DELETE/PUT of a post: nothing is scheduled or
+  // removed at the provider.
+  { methods: ["GET", "POST"], pattern: /^\/posts$/ },
+  { methods: ["GET"], pattern: new RegExp(`^/posts/${ZID}$`) },
+  { methods: ["POST"], pattern: /^\/media\/presign$/ },
+  { methods: ["GET"], pattern: new RegExp(`^/accounts/${ZID}/instagram/publishing-limit$`) },
+  // Analytics (reads only).
+  { methods: ["GET"], pattern: /^\/analytics$/ },
+  { methods: ["GET"], pattern: new RegExp(`^/accounts/${ZID}/instagram/stories/${ZID}/insights$`) },
+  {
+    methods: ["GET"],
+    pattern: /^\/analytics\/instagram\/(?:account-insights|demographics|follower-history)$/,
+  },
 ];
 
 /** `/zernio/api/v1/<path>` → `/api/v1/<path>`, or null when the pair is not allowlisted. */

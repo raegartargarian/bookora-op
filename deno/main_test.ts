@@ -1008,7 +1008,7 @@ Deno.test("resolveZernioPath admits only allowlisted method+path pairs", () => {
   assertEquals(resolveZernioPath("GET", "/zernio/v1/profiles"), null);
 });
 
-Deno.test("resolveZernioPath covers every call the backend makes, and nothing that publishes", () => {
+Deno.test("resolveZernioPath covers every call the backend makes: DMs, publishing and analytics, and nothing else", () => {
   const ok: Array<[string, string]> = [
     ["GET", "/profiles"],
     ["POST", "/profiles"],
@@ -1024,12 +1024,30 @@ Deno.test("resolveZernioPath covers every call the backend makes, and nothing th
     ["DELETE", "/webhooks/settings"],
     ["GET", "/content-retention"],
     ["PUT", "/content-retention"],
+    ["POST", "/posts"],
+    ["GET", "/posts"],
+    ["GET", "/posts/6b00ab1c8e219b00fcaf6371"],
+    ["POST", "/media/presign"],
+    ["GET", "/accounts/6b00ab1c8e219b00fcaf6371/instagram/publishing-limit"],
+    ["GET", "/analytics"],
+    ["GET", "/accounts/6b00ab1c8e219b00fcaf6371/instagram/stories/17900000000000001/insights"],
+    ["GET", "/analytics/instagram/account-insights"],
+    ["GET", "/analytics/instagram/demographics"],
+    ["GET", "/analytics/instagram/follower-history"],
   ];
   for (const [method, path] of ok) {
     assertEquals(resolveZernioPath(method, `/zernio/api/v1${path}`), `/api/v1${path}`, path);
   }
   const refused: Array<[string, string]> = [
-    ["POST", "/posts"],
+    ["DELETE", "/posts/p1"],
+    ["PUT", "/posts/p1"],
+    ["POST", "/posts/p1"],
+    ["POST", "/media"],
+    ["GET", "/media/presign"],
+    ["POST", "/analytics"],
+    ["GET", "/accounts/a1/instagram/anything-else"],
+    ["POST", "/accounts/a1/instagram/publishing-limit"],
+    ["GET", "/analytics/instagram/other"],
     ["DELETE", "/profiles"],
     ["PUT", "/accounts/a1"],
     ["DELETE", "/inbox/comments/p1"],
@@ -1117,7 +1135,7 @@ Deno.test("zernio route refuses a path or method off the allowlist with 404", as
   const stub = stubFetch(okJson);
   try {
     const res = await handleRequest(
-      zernio("POST", "/zernio/api/v1/posts", { headers: { "x-proxy-secret": SECRET } }),
+      zernio("DELETE", "/zernio/api/v1/posts/p1", { headers: { "x-proxy-secret": SECRET } }),
       env({ PROXY_SECRET: SECRET }),
     );
     assertEquals(res.status, 404);

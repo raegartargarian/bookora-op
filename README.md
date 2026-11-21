@@ -412,9 +412,13 @@ behind the same `x-proxy-secret` guard. Only `getMe`, `getChat`, `sendMessage`, 
 `backend/src/instagram/provider/zernio/`), behind the same `x-proxy-secret` guard. Only the
 method + path pairs the backend calls are forwarded (`ZERNIO_PATHS` in `deno/main.ts`): profiles,
 the Instagram connect URL, accounts (list, disconnect), inbox conversations and messages (list,
-send), message attachments, the two comment replies, webhook settings and content retention.
-Anything else — publishing a post, any other Zernio surface — is a 404, so a leaked secret cannot
-turn this into a general Zernio relay.
+send), message attachments, the two comment replies, webhook settings and content retention, and
+for publishing: create a post (`POST /posts`, publish now), find or read one (`GET /posts`,
+`GET /posts/{id}`), `POST /media/presign`, the publishing limit and the analytics reads. The media
+upload itself goes from the API straight to Zernio's storage host (the VPS reaches it), never
+through this relay, so there is no media route here. Anything else — deleting or updating a post,
+any other Zernio surface — is a 404: nothing is scheduled or deleted at the provider, and a leaked
+secret cannot turn this into a general Zernio relay.
 
 - Only `authorization`, `content-type` and `idempotency-key` go upstream. Bookora's Zernio key
   travels in `Authorization` from the backend on every call and is **never stored here**.
@@ -437,5 +441,7 @@ Only `deno/main.ts` implements this route — the Netlify and Worker variants do
    add `*.cdninstagram.com,*.fbcdn.net,lookaside.fbsbx.com` to it, then redeploy (step 1's deploy).
 3. Verify: `curl -s -o /dev/null -w '%{http_code}' -H "x-proxy-secret: …" -H "authorization: Bearer x" https://bookora-op.raegartargarian.deno.net/zernio/api/v1/users`
    → `404`; `/zernio/api/v1/profiles` with the real Zernio key → `200`.
+   `POST /zernio/api/v1/posts` with a bad key answers Zernio's 401 (not the relay's 404), and
+   `DELETE /zernio/api/v1/posts/x` answers 404 `unknown_path`.
 4. Console «اینستاگرام (Zernio)»: set the key, generate the webhook secret, «ثبت وب‌هوک», then
    «آزمایش اتصال» → ok.
