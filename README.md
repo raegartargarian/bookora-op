@@ -406,9 +406,9 @@ behind the same `x-proxy-secret` guard. Only `getMe`, `getChat`, `sendMessage`, 
 (default 10 MiB). The bot token is sent by the backend and never stored here. Only
 `deno/main.ts` implements this route — the Netlify and Worker variants do not.
 
-## Zernio route (Instagram DMs)
+## Zernio route (Instagram DMs and publishing)
 
-`<METHOD> /zernio/api/v1/<path>` forwards to `https://zernio.com/api/v1/<path>` (Instagram DMs,
+`<METHOD> /zernio/api/v1/<path>` forwards to `https://zernio.com/api/v1/<path>` (Instagram DMs and publishing,
 `backend/src/instagram/provider/zernio/`), behind the same `x-proxy-secret` guard. Only the
 method + path pairs the backend calls are forwarded (`ZERNIO_PATHS` in `deno/main.ts`): profiles,
 the Instagram connect URL, accounts (list, disconnect), inbox conversations and messages (list,
@@ -438,7 +438,10 @@ Only `deno/main.ts` implements this route — the Netlify and Worker variants do
 1. `git subtree push --prefix=openai-proxy proxy main`, then from `openai-proxy/deno`:
    `deno deploy --org raegartargarian --app bookora-op --prod --json --non-interactive`.
 2. `deno deploy env list --org raegartargarian --app bookora-op`: if `FETCH_ALLOWED_HOSTS` is set,
-   add `*.cdninstagram.com,*.fbcdn.net,lookaside.fbsbx.com` to it, then redeploy (step 1's deploy).
+   add `*.cdninstagram.com,*.fbcdn.net,lookaside.fbsbx.com` to it; `ALLOWED_MODELS` must admit the
+   assistant's models (`INSTAGRAM_DM_MODEL`, `INSTAGRAM_DM_FALLBACK_MODEL`), the caption model
+   (`INSTAGRAM_CAPTION_MODEL`; blank = the DM model) and `VOICE_COMMANDS_TRANSCRIBE_MODEL` (voice notes).
+   Then redeploy (step 1's deploy). Publishing needs no relay variable of its own (no media route).
 3. Verify: `curl -s -o /dev/null -w '%{http_code}' -H "x-proxy-secret: …" -H "authorization: Bearer x" https://bookora-op.raegartargarian.deno.net/zernio/api/v1/users`
    → `404`; `/zernio/api/v1/profiles` with the real Zernio key → `200`.
    `POST /zernio/api/v1/posts` with a bad key answers Zernio's 401 (not the relay's 404), and
