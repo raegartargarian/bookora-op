@@ -53,6 +53,15 @@
  *                         Background create/poll/cancel answer in seconds; the
  *                         generous default only covers the backend's synchronous
  *                         fallback for an account that rejects `background`.
+ *   - OPENAI_UPSTREAM     optional https origin of ANOTHER Bookora relay that
+ *                         `/v1/*` is sent to instead of api.openai.com, with
+ *                         `x-proxy-secret` = OPENAI_UPSTREAM_PROXY_SECRET
+ *                         (default PROXY_SECRET). Set on the Cloudflare build:
+ *                         a Worker's own call to api.openai.com carries the
+ *                         visitor's country (Iran) and is refused, so it hands
+ *                         OpenAI traffic to the Deno relay. `/v1/realtime` is
+ *                         not chained (a WebSocket cannot carry the header).
+ *                         Unset on Deno.
  *
  * Backend wiring:
  *   OPENAI_BASE_URL=https://ai.bookora.net/v1
@@ -738,6 +747,37 @@ const MISCONFIGURED_MESSAGE =
   "This relay is not configured: PROXY_SECRET is unset. It refuses to serve rather than " +
   "act as an open relay to api.openai.com.";
 
+const UPSTREAM_MISCONFIGURED_MESSAGE =
+  "This relay is not configured: OPENAI_UPSTREAM is not an https origin.";
+
+export interface OpenAiUpstream {
+  origin: string;
+  /** Sent as `x-proxy-secret` when the upstream is another relay. */
+  proxySecret: string | null;
+}
+
+/**
+ * Where `/v1/*` is forwarded: api.openai.com, or the relay named by
+ * OPENAI_UPSTREAM. `null` when OPENAI_UPSTREAM is set but is not an https
+ * origin — the caller refuses rather than guess.
+ */
+export function openAiUpstream(env: EnvSource): OpenAiUpstream | null {
+  const raw = env.get("OPENAI_UPSTREAM")?.trim();
+  if (!raw) return { origin: UPSTREAM_ORIGIN, proxySecret: null };
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  return {
+    origin: parsed.origin,
+    proxySecret: configuredSecret(env.get("OPENAI_UPSTREAM_PROXY_SECRET")) ??
+      configuredSecret(env.get("PROXY_SECRET")),
+  };
+}
+
 let warnedUnconfigured = false;
 
 /** Loud once per instance rather than silent on every request. */
@@ -991,13 +1031,16 @@ export async function handleRequest(
 
   // The health check is the deployment's own alarm: it must not answer "ok"
   // while the guard is disabled, or the misconfiguration stays invisible.
+  const openAi = openAiUpstream(env);
   if (url.pathname === "/healthz") {
-    return secret === null
-      ? Response.json(
-        { status: "misconfigured", upstream: UPSTREAM_ORIGIN, error: MISCONFIGURED_MESSAGE },
+    if (secret === null || openAi === null) {
+      const error = secret === null ? MISCONFIGURED_MESSAGE : UPSTREAM_MISCONFIGURED_MESSAGE;
+      return Response.json(
+        { status: "misconfigured", upstream: openAi?.origin ?? UPSTREAM_ORIGIN, error },
         { status: 503, headers: { "cache-control": "no-store" } },
-      )
-      : Response.json({ status: "ok", upstream: UPSTREAM_ORIGIN });
+      );
+    }
+    return Response.json({ status: "ok", upstream: openAi.origin });
   }
 
   if (secret === null) {
@@ -1025,7 +1068,17 @@ export async function handleRequest(
   if (!upstreamPath) {
     return apiError(404, "Not an OpenAI API path — expected /v1/...", "unknown_path");
   }
+  if (openAi === null) {
+    return apiError(503, UPSTREAM_MISCONFIGURED_MESSAGE, "proxy_not_configured");
+  }
   if (upstreamPath === "/v1/realtime") {
+    if (openAi.origin !== UPSTREAM_ORIGIN) {
+      return apiError(
+        501,
+        "Realtime is not relayed through OPENAI_UPSTREAM; connect to OpenAI directly.",
+        "realtime_not_relayed",
+      );
+    }
     return relayRealtime(request, url, env, realtimeDeps);
   }
 
@@ -1075,10 +1128,12 @@ export async function handleRequest(
     }
   }
 
-  const target = `${UPSTREAM_ORIGIN}${upstreamPath}${url.search}`;
+  const target = `${openAi.origin}${upstreamPath}${url.search}`;
+  const forwarded = pickForwardedHeaders(request.headers);
+  if (openAi.proxySecret !== null) forwarded.set("x-proxy-secret", openAi.proxySecret);
   const init: RequestInit = {
     method: request.method,
-    headers: pickForwardedHeaders(request.headers),
+    headers: forwarded,
     redirect: "manual",
   };
   if (bodyBytes && bodyBytes.byteLength > 0) init.body = bodyBytes;

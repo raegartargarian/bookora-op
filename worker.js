@@ -1,4 +1,8 @@
 /**
+ * NOT DEPLOYED. The Cloudflare relay in production is `cloudflare/worker.ts`,
+ * which runs the Deno relay's own `handleRequest`; this older single-file copy
+ * lacks the Telegram, Zernio, /fetch, /webpush and realtime routes.
+ *
  * Cloudflare Worker build of the Bookora OpenAI relay (single file).
  *
  * Functionally identical to `deno/main.ts`. Deploy with `wrangler deploy`, or

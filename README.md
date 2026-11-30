@@ -32,6 +32,32 @@ that (`DELETE` forwarding, a ~1.9 MB image body, and the 413 just past 2 MiB).
 
 ---
 
+## Production routing (since 2026-11-30)
+
+```
+backend ──▶ api.openai.com                                    (first, direct)
+   └─ only if that never connected, or OpenAI refused by country:
+backend ──▶ ai.bookoracloud.ir (Cloudflare) ──▶ Deno relay ──▶ api.openai.com
+```
+
+- **Direct first.** The VPS reaches `api.openai.com` again; the backend's
+  `common/http/openai-route.ts` sends every call there and re-sends it once
+  through the relay only when it certainly never reached OpenAI.
+- **Cloudflare** (`cloudflare/worker.ts` + `wrangler.toml`, Worker `bookora-relay`,
+  custom domain `ai.bookoracloud.ir`) runs this folder's Deno `handleRequest` —
+  one implementation, two platforms. A Worker's own call to `api.openai.com`
+  carries the visitor's country and OpenAI refuses it (`unsupported_country_region_territory`,
+  even with the Worker placed in a US region), so its `/v1/*` is handed to the
+  Deno relay through `OPENAI_UPSTREAM` (a `[vars]` entry), with `x-proxy-secret`.
+  Telegram, Zernio, `/fetch` and `/webpush` are served by the Worker itself.
+  Realtime is not chained (the phone assistant connects to OpenAI directly).
+- **Deno** stays the relay OpenAI accepts. The VPS itself cannot reach it: since
+  2026-11-28 ArvanCloud drops every data packet to `69.67.170.170` after the TCP
+  handshake (a home connection in Iran reaches it fine).
+- Deploy the Worker from `cloudflare/`: `npx wrangler deploy`; secrets
+  `PROXY_SECRET` (= the backend's `OPENAI_PROXY_SECRET`) and `ALLOWED_MODELS`
+  with `npx wrangler secret put`. `wrangler whoami` must name the owner's account.
+
 ## ⚠️ Pick a host that's actually reachable from Iran
 
 The relay only works if the Iran VPS can reach it. Based on current (2025–2026)
@@ -219,17 +245,11 @@ before a bill does.
 
 ## Option B — Cloudflare Worker (custom domain required)
 
-`worker.js` is the whole thing.
-
-1. `npm i -g wrangler && wrangler login` (or paste the file into the dashboard's
-   "Quick edit").
-2. `npx wrangler deploy worker.js`, then add a **route on a custom domain** —
-   `*.workers.dev` is filtered in Iran, so use `ai.bookora.net`.
-3. `wrangler secret put PROXY_SECRET` (and optionally set `ALLOWED_MODELS`,
-   `MAX_BODY_BYTES`, `UPSTREAM_TIMEOUT_MS` as vars).
-4. Backend: `OPENAI_BASE_URL=https://ai.bookora.net/v1` — no path prefix.
-
-Same curl test as above.
+Deployed: see «Production routing» above (`cloudflare/`). The older single-file
+`worker.js` is NOT deployed and lacks the Telegram, Zernio, `/fetch`, `/webpush`
+and realtime routes. On its own a Worker cannot reach OpenAI for an Iranian
+caller, so it is useful only chained to a relay outside Cloudflare
+(`OPENAI_UPSTREAM`).
 
 ---
 

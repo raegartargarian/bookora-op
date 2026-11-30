@@ -1,0 +1,18 @@
+# The backend's fallback route to OpenAI (it calls api.openai.com directly
+# first). `*.workers.dev` is filtered in Iran, so the Worker is reached ONLY on
+# its custom domain; workers_dev stays off.
+name = "bookora-relay"
+main = "worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "ai.bookoracloud.ir", custom_domain = true }]
+
+# A Worker's own call to api.openai.com carries the visitor's country (Iran)
+# and is refused even when the Worker runs in the US, so /v1/* is handed to the
+# Deno relay, which OpenAI accepts. Telegram, Zernio, /fetch and /webpush are
+# served from here directly.
+[vars]
+OPENAI_UPSTREAM = "https://bookora-op.raegartargarian.deno.net"
+
+# Secrets (never here): PROXY_SECRET, ALLOWED_MODELS — `npx wrangler secret put <NAME>`.

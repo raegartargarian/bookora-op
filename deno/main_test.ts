@@ -1527,3 +1527,90 @@ Deno.test("an unreachable push service becomes a 502 that names no endpoint", as
     globalThis.fetch = original;
   }
 });
+
+// --- OPENAI_UPSTREAM (the Cloudflare build hands /v1/* to the Deno relay) ---
+
+Deno.test("OPENAI_UPSTREAM forwards /v1/* to that relay with the proxy secret", async () => {
+  const { captured, restore } = stubFetch(okJson);
+  try {
+    const res = await handleRequest(
+      post("/v1/responses", { model: "gpt-4.1-mini", input: "hi" }, { "x-proxy-secret": SECRET }),
+      env({ PROXY_SECRET: SECRET, OPENAI_UPSTREAM: "https://relay-b.example.net/" }),
+    );
+    assertEquals(res.status, 200);
+    assertEquals(captured[0].url, "https://relay-b.example.net/v1/responses");
+    const headers = captured[0].init.headers as Headers;
+    assertEquals(headers.get("x-proxy-secret"), SECRET);
+    assertEquals(headers.get("authorization"), KEY);
+  } finally {
+    restore();
+  }
+});
+
+Deno.test("OPENAI_UPSTREAM_PROXY_SECRET wins over PROXY_SECRET for the next hop", async () => {
+  const { captured, restore } = stubFetch(okJson);
+  try {
+    await handleRequest(
+      post("/v1/responses", { model: "gpt-4.1-mini" }, { "x-proxy-secret": SECRET }),
+      env({
+        PROXY_SECRET: SECRET,
+        OPENAI_UPSTREAM: "https://relay-b.example.net",
+        OPENAI_UPSTREAM_PROXY_SECRET: "other-hop",
+      }),
+    );
+    assertEquals((captured[0].init.headers as Headers).get("x-proxy-secret"), "other-hop");
+  } finally {
+    restore();
+  }
+});
+
+Deno.test("without OPENAI_UPSTREAM no proxy secret is sent to OpenAI", async () => {
+  const { captured, restore } = stubFetch(okJson);
+  try {
+    await handleRequest(
+      post("/v1/responses", { model: "gpt-4.1-mini" }, { "x-proxy-secret": SECRET }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(captured[0].url, "https://api.openai.com/v1/responses");
+    assertEquals((captured[0].init.headers as Headers).get("x-proxy-secret"), null);
+  } finally {
+    restore();
+  }
+});
+
+Deno.test("a non-https OPENAI_UPSTREAM is refused and reported by /healthz", async () => {
+  const { captured, restore } = stubFetch(okJson);
+  try {
+    const vars = { PROXY_SECRET: SECRET, OPENAI_UPSTREAM: "http://relay-b.example.net" };
+    const res = await handleRequest(
+      post("/v1/responses", { model: "gpt-4.1-mini" }, { "x-proxy-secret": SECRET }),
+      env(vars),
+    );
+    assertEquals(res.status, 503);
+    assertEquals(captured.length, 0);
+    const health = await handleRequest(new Request("https://ai.bookora.net/healthz"), env(vars));
+    assertEquals(health.status, 503);
+    assertEquals((await health.json()).status, "misconfigured");
+  } finally {
+    restore();
+  }
+});
+
+Deno.test("/healthz names the chained upstream", async () => {
+  const res = await handleRequest(
+    new Request("https://ai.bookora.net/healthz"),
+    env({ PROXY_SECRET: SECRET, OPENAI_UPSTREAM: "https://relay-b.example.net" }),
+  );
+  assertEquals(await res.json(), { status: "ok", upstream: "https://relay-b.example.net" });
+});
+
+Deno.test("realtime is not chained through OPENAI_UPSTREAM", async () => {
+  const req = new Request("https://ai.bookora.net/v1/realtime?model=gpt-realtime", {
+    headers: { upgrade: "websocket", authorization: KEY, "x-proxy-secret": SECRET },
+  });
+  const res = await handleRequest(
+    req,
+    env({ PROXY_SECRET: SECRET, OPENAI_UPSTREAM: "https://relay-b.example.net" }),
+  );
+  assertEquals(res.status, 501);
+});
