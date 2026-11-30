@@ -470,7 +470,10 @@ async function relayWebPush(request: Request, url: URL, env: EnvSource): Promise
       timedOut ? "upstream_timeout" : "upstream_unreachable",
     );
   }
-  const out = new Headers({ "cache-control": "no-store" });
+  // The marker: this status is the push service's own. Every answer of the
+  // relay itself (a refusal, a timeout, an unknown path on an old relay)
+  // lacks it, so the backend never drops a subscription on the relay's word.
+  const out = new Headers({ "cache-control": "no-store", "x-webpush-upstream": "1" });
   const contentType = upstream.headers.get("content-type");
   if (contentType) out.set("content-type", contentType);
   const retryAfter = upstream.headers.get("retry-after");

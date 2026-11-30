@@ -479,6 +479,9 @@ signs the VAPID header on the VPS; the relay only carries the finished request, 
   `content-type`) and at most 1 KiB of its body; a network failure is 502 `upstream_unreachable`
   (504 `upstream_timeout` after `UPSTREAM_TIMEOUT_MS`). The endpoint is a credential of the
   subscription: the relay never logs it and no error message names it.
+- Every answer passed through from the push service carries `x-webpush-upstream: 1`; the relay's
+  own answers (400, 403, 413, 502, 504, an unknown path) never do. The backend drops or counts a
+  subscription only on a marked answer, so a relay without this route cannot delete them.
 - The OpenAI `ALLOWED_MODELS` check does not apply.
 
 Only `deno/main.ts` implements this route — Deno Deploy is the production host; `worker.js` and

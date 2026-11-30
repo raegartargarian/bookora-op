@@ -1423,6 +1423,8 @@ Deno.test("/webpush refuses a bad endpoint without calling upstream", async () =
         env({ PROXY_SECRET: SECRET }),
       );
       assertEquals(res.status, 400, String(endpoint));
+      // The relay's own refusal carries no upstream marker.
+      assertEquals(res.headers.get("x-webpush-upstream"), null);
       assertEquals((await res.json()).error.code, "invalid_endpoint");
     }
     assertEquals(stub.captured.length, 0);
@@ -1484,6 +1486,8 @@ Deno.test("/webpush passes a 410 and a 429's retry-after through, body capped at
       env({ PROXY_SECRET: SECRET }),
     );
     assertEquals(res.status, 410);
+    // The marker tells the backend this status is the push service's own.
+    assertEquals(res.headers.get("x-webpush-upstream"), "1");
     assertEquals(await res.text(), "expired");
   } finally {
     gone.restore();
@@ -1497,6 +1501,7 @@ Deno.test("/webpush passes a 410 and a 429's retry-after through, body capped at
       env({ PROXY_SECRET: SECRET }),
     );
     assertEquals(res.status, 429);
+    assertEquals(res.headers.get("x-webpush-upstream"), "1");
     assertEquals(res.headers.get("retry-after"), "120");
     assertEquals((await res.arrayBuffer()).byteLength, 1024);
   } finally {
