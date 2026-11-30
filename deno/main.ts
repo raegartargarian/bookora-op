@@ -43,6 +43,7 @@
  *   - FETCH_ALLOWED_HOSTS  optional host allowlist for `/fetch` (`*.example.com` ok)
  *   - FETCH_MAX_BODY_BYTES optional cap for `/fetch` responses (default 15 MiB)
  *   - TELEGRAM_MAX_BODY_BYTES optional cap for `/telegram/*` uploads (default 10 MiB)
+ *   - WEBPUSH_MAX_BODY_BYTES optional cap for `/webpush` bodies (default 8192)
  *   - REALTIME_MAX_SECONDS optional cap on one `/v1/realtime` WebSocket session
  *                         (default 1800). ALLOWED_MODELS must admit the phone
  *                         assistant's model too, e.g. `gpt-realtime*`.
@@ -359,6 +360,147 @@ async function relayZernio(request: Request, url: URL, env: EnvSource): Promise<
     if (value) out.set(name, value);
   }
   return new Response(upstream.body, { status: upstream.status, headers: out });
+}
+
+/**
+ * ── WEB PUSH (patient PWA) ───────────────────────────────────────────────────
+ *
+ * The backend sends patient notifications as Web Push (RFC 8030, encrypted with
+ * RFC 8291 and signed with VAPID on the VPS), but the VPS may not reach the
+ * browser vendors' push services. It posts the finished request here instead:
+ *
+ *   POST /webpush?endpoint=<urlencoded subscription endpoint>  ──▶  that endpoint
+ *
+ * Behind the same `x-proxy-secret`, and narrow: POST only, https only, the host
+ * exactly one of `WEBPUSH_HOSTS` with no port and no user-info (the backend's
+ * `PUSH_SERVICE_HOSTS` is the same list; `push-hosts-parity.spec.ts` reads this
+ * file). Only the Web Push headers in `WEBPUSH_FORWARDED_HEADERS` go upstream;
+ * the body is already encrypted on the VPS and passes through byte for byte.
+ * Redirects are never followed. The answer is the push service's status with
+ * `retry-after` and at most 1 KiB of its body. The endpoint is a credential of
+ * the subscription: nothing here logs it, and no error message names it. Body
+ * cap: `WEBPUSH_MAX_BODY_BYTES` (default 8 KiB), declared and read.
+ */
+export const WEBPUSH_HOSTS = [
+  "fcm.googleapis.com",
+  "web.push.apple.com",
+  "updates.push.services.mozilla.com",
+];
+const WEBPUSH_FORWARDED_HEADERS = [
+  "authorization",
+  "content-encoding",
+  "content-type",
+  "crypto-key",
+  "encryption",
+  "ttl",
+  "urgency",
+  "topic",
+];
+const DEFAULT_WEBPUSH_MAX_BODY_BYTES = 8 * 1024;
+const WEBPUSH_RETURNED_BODY_BYTES = 1024;
+
+/** The push endpoint as a URL, or null unless https on an exact allowed host, no port, no user-info. */
+export function webPushTarget(raw: string | null): URL | null {
+  if (!raw || raw.length > 2048) return null;
+  // Judge the authority as written: the URL parser drops a default `:443`.
+  const prefix = "https://";
+  if (!raw.startsWith(prefix)) return null;
+  const rest = raw.slice(prefix.length);
+  const end = rest.search(/[/?#\\]/);
+  const authority = end === -1 ? rest : rest.slice(0, end);
+  if (!WEBPUSH_HOSTS.includes(authority)) return null;
+  let target: URL;
+  try {
+    target = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (
+    target.protocol !== "https:" || target.username || target.password || target.port ||
+    !WEBPUSH_HOSTS.includes(target.hostname)
+  ) {
+    return null;
+  }
+  return target;
+}
+
+async function relayWebPush(request: Request, url: URL, env: EnvSource): Promise<Response> {
+  if (request.method !== "POST") {
+    return apiError(405, "Method not allowed.", "method_not_allowed");
+  }
+  const target = webPushTarget(url.searchParams.get("endpoint"));
+  if (!target) {
+    return apiError(400, "endpoint must be an allowed push service URL.", "invalid_endpoint");
+  }
+  const maxBodyBytes = positiveInt(
+    env.get("WEBPUSH_MAX_BODY_BYTES"),
+    DEFAULT_WEBPUSH_MAX_BODY_BYTES,
+  );
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > maxBodyBytes) {
+    return apiError(413, `Request body exceeds ${maxBodyBytes} bytes.`, "payload_too_large");
+  }
+  const body = await readCapped(request, maxBodyBytes);
+  if (body === "too_large") {
+    return apiError(413, `Request body exceeds ${maxBodyBytes} bytes.`, "payload_too_large");
+  }
+  const headers = new Headers();
+  for (const name of WEBPUSH_FORWARDED_HEADERS) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const timeoutMs = positiveInt(env.get("UPSTREAM_TIMEOUT_MS"), DEFAULT_TIMEOUT_MS);
+  let upstream: Response;
+  try {
+    upstream = await fetch(target.href, {
+      method: "POST",
+      headers,
+      body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    // Never the error's message: it may carry the endpoint.
+    const timedOut = (err as Error).name === "TimeoutError";
+    return apiError(
+      timedOut ? 504 : 502,
+      timedOut
+        ? `Push service did not respond within ${timeoutMs}ms.`
+        : "Push service unreachable.",
+      timedOut ? "upstream_timeout" : "upstream_unreachable",
+    );
+  }
+  const out = new Headers({ "cache-control": "no-store" });
+  const contentType = upstream.headers.get("content-type");
+  if (contentType) out.set("content-type", contentType);
+  const retryAfter = upstream.headers.get("retry-after");
+  if (retryAfter) out.set("retry-after", retryAfter);
+  const answer = await readCappedBody(upstream, WEBPUSH_RETURNED_BODY_BYTES);
+  // A null-body status (204, 304) cannot carry even an empty buffer.
+  const nullBody = upstream.status === 204 || upstream.status === 304 || upstream.status === 205;
+  return new Response(nullBody ? null : answer, { status: upstream.status, headers: out });
+}
+
+/** At most `max` bytes of a response body; the rest is cancelled, never read. */
+async function readCappedBody(response: Response, max: number): Promise<ArrayBuffer> {
+  const out = new Uint8Array(max);
+  let total = 0;
+  if (!response.body) return new ArrayBuffer(0);
+  const reader = response.body.getReader();
+  try {
+    while (total < max) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.byteLength, max - total);
+      out.set(value.subarray(0, take), total);
+      total += take;
+    }
+  } catch {
+    // A body that fails mid-read still answers with the status.
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return out.slice(0, total).buffer;
 }
 
 async function relayTelegram(request: Request, url: URL, env: EnvSource): Promise<Response> {
@@ -871,6 +1013,9 @@ export async function handleRequest(
   }
   if (url.pathname === "/fetch") {
     return relayFetch(request, url, env);
+  }
+  if (url.pathname === "/webpush") {
+    return relayWebPush(request, url, env);
   }
 
   const upstreamPath = resolveUpstreamPath(url.pathname);

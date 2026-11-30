@@ -456,3 +456,42 @@ Only `deno/main.ts` implements this route — the Netlify and Worker variants do
    `DELETE /zernio/api/v1/posts/x` answers 404 `unknown_path`.
 4. Console «اینستاگرام (Zernio)»: set the key, generate the webhook secret, «ثبت وب‌هوک», then
    «آزمایش اتصال» → ok.
+
+## Web Push route (patient PWA notifications)
+
+`POST /webpush?endpoint=<urlencoded subscription endpoint>` forwards one Web Push request to the
+browser vendor's push service (`backend/src/patient-push/send/`, `PATIENT_PUSH_ROUTE=relay`, the
+default), behind the same `x-proxy-secret` guard. The backend encrypts the payload (RFC 8291) and
+signs the VAPID header on the VPS; the relay only carries the finished request, byte for byte.
+
+- **POST only** (anything else 405), and the endpoint must be `https://` on exactly one of
+  `WEBPUSH_HOSTS` in `deno/main.ts` — `fcm.googleapis.com`, `web.push.apple.com`,
+  `updates.push.services.mozilla.com` — with no port (not even `:443`) and no user-info; anything
+  else is 400 `invalid_endpoint` and never reaches upstream. The backend refuses any other host at
+  subscribe time with the same list (`PUSH_SERVICE_HOSTS` in `@bookora/shared`);
+  `backend/src/patient-push/send/push-hosts-parity.spec.ts` reads this file and fails when the two
+  differ — change both together.
+- Only `authorization`, `content-encoding`, `content-type`, `crypto-key`, `encryption`, `ttl`,
+  `urgency` and `topic` go upstream (no cookie, no forwarded-for, not the proxy secret).
+- `WEBPUSH_MAX_BODY_BYTES` (optional, default `8192`) caps the body, checked on the declared length
+  and on the bytes read (413 `payload_too_large`).
+- Redirects are never followed. The push service's status comes back with `retry-after` (and
+  `content-type`) and at most 1 KiB of its body; a network failure is 502 `upstream_unreachable`
+  (504 `upstream_timeout` after `UPSTREAM_TIMEOUT_MS`). The endpoint is a credential of the
+  subscription: the relay never logs it and no error message names it.
+- The OpenAI `ALLOWED_MODELS` check does not apply.
+
+Only `deno/main.ts` implements this route — Deno Deploy is the production host; `worker.js` and
+`netlify/` are untouched and do not carry it.
+
+### Web Push release steps (the owner, at the batch release — never during development)
+
+1. `git subtree push --prefix=openai-proxy proxy main`, then from `openai-proxy/deno`:
+   `deno deploy --org raegartargarian --app bookora-op --prod --json --non-interactive`.
+   No relay variable is needed (`WEBPUSH_MAX_BODY_BYTES` only to change the 8 KiB cap).
+2. Verify: `curl -s -o /dev/null -w '%{http_code}' -X POST -H "x-proxy-secret: …" 'https://bookora-op.raegartargarian.deno.net/webpush?endpoint=https%3A%2F%2Fexample.com%2Fx'`
+   → `400`; the same with `-X GET` → `405`; with `endpoint=https%3A%2F%2Ffcm.googleapis.com%2Ffcm%2Fsend%2Fx`
+   and an empty body → FCM's own 4xx (not the relay's 400).
+3. From the VPS, check whether the three push hosts answer directly
+   (`curl -sI https://fcm.googleapis.com https://web.push.apple.com https://updates.push.services.mozilla.com`);
+   if they all do, `PATIENT_PUSH_ROUTE=direct` in the remote `.env` skips the relay.

@@ -22,6 +22,8 @@ import {
   resolveUpstreamPath,
   resolveZernioPath,
   safeEqual,
+  WEBPUSH_HOSTS,
+  webPushTarget,
   ZERNIO_PATHS,
 } from "./main.ts";
 
@@ -1258,6 +1260,264 @@ Deno.test("an unreachable zernio upstream becomes a 502", async () => {
     );
     assertEquals(res.status, 502);
     assertEquals((await res.json()).error.code, "upstream_unreachable");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+// --- web push --------------------------------------------------------------
+
+function webPush(
+  endpoint: string | null,
+  init: { method?: string; headers?: Record<string, string>; body?: BodyInit } = {},
+) {
+  const qs = endpoint === null ? "" : `?endpoint=${encodeURIComponent(endpoint)}`;
+  const method = init.method ?? "POST";
+  return new Request(`https://ai.bookora.net/webpush${qs}`, {
+    method,
+    headers: { "x-proxy-secret": SECRET, ...(init.headers ?? {}) },
+    body: method === "GET" || method === "HEAD" ? undefined : init.body,
+  });
+}
+
+const PUSH_HEADERS: Record<string, string> = {
+  authorization: "vapid t=eyJ.x.y, k=BPub",
+  "content-encoding": "aes128gcm",
+  "content-type": "application/octet-stream",
+  "crypto-key": "p256ecdsa=BPub",
+  encryption: "salt=abc",
+  ttl: "86400",
+  urgency: "high",
+  topic: "appt-abc",
+};
+
+Deno.test("WEBPUSH_HOSTS is exactly the three push services", () => {
+  assertEquals(WEBPUSH_HOSTS, [
+    "fcm.googleapis.com",
+    "web.push.apple.com",
+    "updates.push.services.mozilla.com",
+  ]);
+});
+
+Deno.test("webPushTarget admits https on the three exact hosts only", () => {
+  assertEquals(
+    webPushTarget("https://fcm.googleapis.com/fcm/send/abc")?.href,
+    "https://fcm.googleapis.com/fcm/send/abc",
+  );
+  assert(webPushTarget("https://web.push.apple.com/QK1"));
+  assert(webPushTarget("https://updates.push.services.mozilla.com/wpush/v2/x"));
+  for (
+    const bad of [
+      null,
+      "",
+      "not a url",
+      "http://fcm.googleapis.com/fcm/send/abc",
+      "https://fcm.googleapis.com:443/fcm/send/abc",
+      "https://fcm.googleapis.com:8443/fcm/send/abc",
+      "https://user:pw@fcm.googleapis.com/fcm/send/abc",
+      "https://fcm.googleapis.com.evil.com/x",
+      "https://evil.fcm.googleapis.com/x",
+      "https://zernio.com/api/v1/accounts",
+      "https://FCM.googleapis.com/x",
+    ]
+  ) {
+    assertEquals(webPushTarget(bad), null, String(bad));
+  }
+});
+
+Deno.test("/webpush needs the proxy secret", async () => {
+  const stub = stubFetch(() => new Response(null, { status: 201 }));
+  try {
+    const res = await handleRequest(
+      new Request(
+        `https://ai.bookora.net/webpush?endpoint=${
+          encodeURIComponent("https://fcm.googleapis.com/x")
+        }`,
+        { method: "POST", body: "x" },
+      ),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 403);
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/webpush refuses a method other than POST", async () => {
+  const stub = stubFetch(() => new Response(null, { status: 201 }));
+  try {
+    for (const method of ["GET", "PUT", "DELETE"]) {
+      const res = await handleRequest(
+        webPush("https://fcm.googleapis.com/x", { method, body: "x" }),
+        env({ PROXY_SECRET: SECRET }),
+      );
+      assertEquals(res.status, 405, method);
+    }
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+for (
+  const endpoint of [
+    "https://fcm.googleapis.com/fcm/send/abc:def",
+    "https://web.push.apple.com/QK1-x",
+    "https://updates.push.services.mozilla.com/wpush/v2/gAAA",
+  ]
+) {
+  Deno.test(`/webpush forwards to ${new URL(endpoint).hostname} with only allow-listed headers`, async () => {
+    const stub = stubFetch(() => new Response(null, { status: 201 }));
+    const body = new Uint8Array([0, 1, 2, 250, 251, 252, 255, 10, 13]);
+    try {
+      const res = await handleRequest(
+        webPush(endpoint, {
+          headers: {
+            ...PUSH_HEADERS,
+            cookie: "session=1",
+            "x-forwarded-for": "1.2.3.4",
+            "x-extra": "nope",
+          },
+          body,
+        }),
+        env({ PROXY_SECRET: SECRET }),
+      );
+      assertEquals(res.status, 201);
+      assertEquals(stub.captured.length, 1);
+      const sent = stub.captured[0];
+      assertEquals(sent.url, endpoint);
+      assertEquals(sent.init.method, "POST");
+      assertEquals(sent.init.redirect, "manual");
+      assert(sent.init.signal);
+      const headers = new Headers(sent.init.headers);
+      for (const [name, value] of Object.entries(PUSH_HEADERS)) {
+        assertEquals(headers.get(name), value, name);
+      }
+      for (const name of ["cookie", "x-forwarded-for", "x-extra", "x-proxy-secret"]) {
+        assertEquals(headers.get(name), null, name);
+      }
+      assertEquals([...headers.keys()].sort(), Object.keys(PUSH_HEADERS).sort());
+      assertEquals(new Uint8Array(sent.init.body as ArrayBuffer), body);
+    } finally {
+      stub.restore();
+    }
+  });
+}
+
+Deno.test("/webpush refuses a bad endpoint without calling upstream", async () => {
+  const stub = stubFetch(() => new Response(null, { status: 201 }));
+  try {
+    for (
+      const endpoint of [
+        "http://fcm.googleapis.com/x",
+        "https://fcm.googleapis.com:8443/x",
+        "https://fcm.googleapis.com:443/x",
+        "https://fcm.googleapis.com.evil.com/x",
+        "https://zernio.com/api/v1/accounts",
+        null,
+      ]
+    ) {
+      const res = await handleRequest(
+        webPush(endpoint, { headers: PUSH_HEADERS, body: "x" }),
+        env({ PROXY_SECRET: SECRET }),
+      );
+      assertEquals(res.status, 400, String(endpoint));
+      assertEquals((await res.json()).error.code, "invalid_endpoint");
+    }
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/webpush refuses a body over 8 KiB, declared or read", async () => {
+  const stub = stubFetch(() => new Response(null, { status: 201 }));
+  try {
+    const big = new Uint8Array(9 * 1024);
+    const declared = await handleRequest(
+      webPush("https://fcm.googleapis.com/x", { headers: PUSH_HEADERS, body: big }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(declared.status, 413);
+    // A stream has no declared length: the bytes read are what is judged.
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(5 * 1024));
+        c.enqueue(new Uint8Array(4 * 1024));
+        c.close();
+      },
+    });
+    const read = await handleRequest(
+      webPush("https://fcm.googleapis.com/x", { headers: PUSH_HEADERS, body: stream }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(read.status, 413);
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/webpush returns an upstream redirect instead of following it", async () => {
+  const stub = stubFetch(() =>
+    new Response(null, { status: 302, headers: { location: "https://evil.example/x" } })
+  );
+  try {
+    const res = await handleRequest(
+      webPush("https://fcm.googleapis.com/x", { headers: PUSH_HEADERS, body: "x" }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 302);
+    assertEquals(res.headers.get("location"), null);
+    assertEquals(stub.captured.length, 1);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/webpush passes a 410 and a 429's retry-after through, body capped at 1 KiB", async () => {
+  const gone = stubFetch(() => new Response("expired", { status: 410 }));
+  try {
+    const res = await handleRequest(
+      webPush("https://web.push.apple.com/x", { headers: PUSH_HEADERS, body: "x" }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 410);
+    assertEquals(await res.text(), "expired");
+  } finally {
+    gone.restore();
+  }
+  const busy = stubFetch(() =>
+    new Response("z".repeat(5000), { status: 429, headers: { "retry-after": "120" } })
+  );
+  try {
+    const res = await handleRequest(
+      webPush("https://fcm.googleapis.com/x", { headers: PUSH_HEADERS, body: "x" }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 429);
+    assertEquals(res.headers.get("retry-after"), "120");
+    assertEquals((await res.arrayBuffer()).byteLength, 1024);
+  } finally {
+    busy.restore();
+  }
+});
+
+Deno.test("an unreachable push service becomes a 502 that names no endpoint", async () => {
+  const original = globalThis.fetch;
+  const endpoint = "https://fcm.googleapis.com/fcm/send/secret-token-123";
+  globalThis.fetch =
+    (() => Promise.reject(new Error(`connect failed ${endpoint}`))) as typeof fetch;
+  try {
+    const res = await handleRequest(
+      webPush(endpoint, { headers: PUSH_HEADERS, body: "x" }),
+      env({ PROXY_SECRET: SECRET }),
+    );
+    assertEquals(res.status, 502);
+    const text = await res.text();
+    assertEquals(JSON.parse(text).error.code, "upstream_unreachable");
+    assert(!text.includes("secret-token-123"));
   } finally {
     globalThis.fetch = original;
   }
