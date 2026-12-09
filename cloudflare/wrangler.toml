@@ -10,8 +10,9 @@ routes = [{ pattern = "ai.bookoracloud.ir", custom_domain = true }]
 
 # A Worker's own call to api.openai.com carries the visitor's country (Iran)
 # and is refused even when the Worker runs in the US, so /v1/* is handed to the
-# Deno relay, which OpenAI accepts. Telegram, Zernio, /fetch and /webpush are
-# served from here directly.
+# Deno relay, which OpenAI accepts. Telegram, Zernio, /fetch, /webpush and /fcm
+# are served from here directly. /fcm needs FCM_PROJECT_ID here (added at the
+# release, see README «FCM release steps»).
 [vars]
 OPENAI_UPSTREAM = "https://bookora-op.raegartargarian.deno.net"
 

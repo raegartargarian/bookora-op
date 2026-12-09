@@ -518,3 +518,44 @@ Only `deno/main.ts` implements this route — Deno Deploy is the production host
 3. From the VPS, check whether the three push hosts answer directly
    (`curl -sI https://fcm.googleapis.com https://web.push.apple.com https://updates.push.services.mozilla.com`);
    if they all do, `PATIENT_PUSH_ROUTE=direct` in the remote `.env` skips the relay.
+
+## FCM route (patient app push)
+
+The patient app's notifications go out through Firebase Cloud Messaging (cycle tracking Part 7).
+Two method + path pairs only (`FCM_PATHS` in `deno/main.ts`), behind the same `x-proxy-secret`:
+
+- `POST /fcm/token` → `https://oauth2.googleapis.com/token`: the backend's signed service-account
+  assertion swapped for an access token. The body must be form-encoded with exactly `grant_type`
+  (`urn:ietf:params:oauth:grant-type:jwt-bearer`) and `assertion` (three base64url segments); only
+  `content-type` goes upstream.
+- `POST /fcm/v1/projects/<FCM_PROJECT_ID>/messages:send` → the same path on `fcm.googleapis.com`,
+  for ONE pinned project. Needs `Authorization` (401 `missing_authorization`); only `authorization`
+  and `content-type` go upstream. The body must be the closed message shape: `{ message }` with
+  `token`, `notification` (`title`, `body`), `android` (`collapse_key` `bk-updates`,
+  `notification` exactly `{ channel_id: "updates_v1" }`) and `data` of exactly `k` (`p1`–`p8`,
+  `c1`–`c8`) and `i`; every leaf a string. No topic, condition, `validate_only`, apns or webpush
+  block. `packages/shared/test/cycle-fcm-relay-parity.spec.ts` holds the relay's key lists equal to
+  `@bookora/shared/cycle` — change both together.
+- Any other method, path, project, a query string, a dot segment or an encoded slash is 404
+  `unknown_path`; a refused body is 400 `fcm_body_refused`; an unset `FCM_PROJECT_ID` is 503
+  `fcm_not_configured`; over 4 KiB (declared or read) is 413. All of these are refused before any
+  upstream call.
+- Redirects are never followed. Google's status comes back with `content-type`, `retry-after`
+  and `x-fcm-upstream: 1`; the relay's own answers never carry the marker, so the backend never
+  drops a device on the relay's word. No key is stored here and nothing is logged.
+- `FCM_PROJECT_ID` is set on BOTH hosts (Deno Deploy and the Worker's `[vars]`). The OpenAI
+  `ALLOWED_MODELS` check does not apply.
+
+The Worker serves `/fcm/*` itself (it is not chained to the Deno relay). If Google ever refuses the
+Worker's egress, the answer is a second Worker var, not a change to the backend.
+
+### FCM release steps (the owner, at the batch release — never during development)
+
+1. `git subtree push --prefix=openai-proxy proxy main`.
+2. From `openai-proxy/deno`:
+   `deno deploy env add FCM_PROJECT_ID <id> --org raegartargarian --app bookora-op`, then
+   `deno deploy --org raegartargarian --app bookora-op --prod --json --non-interactive`.
+3. From `openai-proxy/cloudflare`: add `FCM_PROJECT_ID = "<id>"` under `[vars]` in
+   `wrangler.toml`, then `npx wrangler deploy`.
+4. Verify: `curl -s -X POST -H "x-proxy-secret: …" https://ai.bookoracloud.ir/fcm/v1/projects/<id>/messages:send`
+   → 401 `missing_authorization` (the route is live, nothing was sent).

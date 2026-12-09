@@ -12,12 +12,16 @@ import {
   bearerKey,
   DEFAULT_TIMEOUT_MS,
   extractModel,
+  FCM_PATHS,
   handleRequest,
+  isFcmMessageBody,
+  isFcmTokenBody,
   isFetchTargetAllowed,
   isModelAllowed,
   parseAllowedModels,
   type RealtimeDeps,
   type RelaySocket,
+  resolveFcmTarget,
   resolveTelegramPath,
   resolveUpstreamPath,
   resolveZernioPath,
@@ -1613,4 +1617,473 @@ Deno.test("realtime is not chained through OPENAI_UPSTREAM", async () => {
     env({ PROXY_SECRET: SECRET, OPENAI_UPSTREAM: "https://relay-b.example.net" }),
   );
   assertEquals(res.status, 501);
+});
+
+// --- FCM (patient app push) ------------------------------------------------
+
+const FCM_PROJECT = "bookora-app";
+const FCM_ENV = { PROXY_SECRET: SECRET, FCM_PROJECT_ID: FCM_PROJECT };
+const FCM_SEND_PATH = `/fcm/v1/projects/${FCM_PROJECT}/messages:send`;
+const FCM_TOKEN_BODY =
+  "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=a.b.c";
+const FCM_OK = {
+  message: {
+    token: "device-token-123",
+    notification: { title: "بوکورا", body: "یک یادآوری تازه داری" },
+    android: { collapse_key: "bk-updates", notification: { channel_id: "updates_v1" } },
+    data: { k: "p1", i: "a1B2_c-3" },
+  },
+};
+
+function fcm(
+  path: string,
+  init: { method?: string; headers?: Record<string, string>; body?: BodyInit; secret?: boolean } =
+    {},
+) {
+  const method = init.method ?? "POST";
+  const headers: Record<string, string> = { ...(init.headers ?? {}) };
+  if (init.secret !== false) headers["x-proxy-secret"] = SECRET;
+  return new Request(`https://ai.bookora.net${path}`, {
+    method,
+    headers,
+    body: method === "GET" || method === "HEAD" ? undefined : init.body,
+  });
+}
+
+function fcmSend(json: unknown, headers: Record<string, string> = {}) {
+  return fcm(FCM_SEND_PATH, {
+    headers: { authorization: "Bearer ya29.token", "content-type": "application/json", ...headers },
+    body: JSON.stringify(json),
+  });
+}
+
+Deno.test("/fcm needs the proxy secret", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    for (const path of ["/fcm/token", FCM_SEND_PATH]) {
+      const res = await handleRequest(
+        fcm(path, { secret: false, body: FCM_TOKEN_BODY }),
+        env(FCM_ENV),
+      );
+      assertEquals(res.status, 403, path);
+      assertEquals((await res.json()).error.code, "invalid_proxy_secret");
+    }
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("FCM_PATHS is exactly the token and the send pair", () => {
+  assertEquals(FCM_PATHS.map((p) => [p.method, p.pattern.source, p.upstream]), [
+    ["POST", "^\\/fcm\\/token$", "token"],
+    ["POST", "^\\/fcm\\/v1\\/projects\\/([a-z0-9-]{6,30})\\/messages:send$", "send"],
+  ]);
+});
+
+Deno.test("resolveFcmTarget admits the two pairs of the pinned project only", () => {
+  assertEquals(resolveFcmTarget("POST", "/fcm/token", "", FCM_PROJECT), {
+    kind: "token",
+    url: "https://oauth2.googleapis.com/token",
+  });
+  assertEquals(resolveFcmTarget("POST", FCM_SEND_PATH, "", FCM_PROJECT), {
+    kind: "send",
+    url: `https://fcm.googleapis.com/v1/projects/${FCM_PROJECT}/messages:send`,
+  });
+  const bad: Array<[string, string, string, string | undefined]> = [
+    ["GET", "/fcm/token", "", FCM_PROJECT],
+    ["post", "/fcm/token", "", FCM_PROJECT],
+    ["POST", "/fcm/token", "?x=1", FCM_PROJECT],
+    ["POST", "/fcm/token", "?", FCM_PROJECT],
+    ["POST", "/fcm/token/", "", FCM_PROJECT],
+    ["POST", FCM_SEND_PATH, "", undefined],
+    ["POST", FCM_SEND_PATH, "", ""],
+    ["POST", "/fcm/v1/projects/other-app/messages:send", "", FCM_PROJECT],
+    ["POST", "/fcm/v1/projects/bookora-app/messages", "", FCM_PROJECT],
+    ["POST", "/fcm/v1/projects/bookora-app/messages:send/..", "", FCM_PROJECT],
+    ["POST", "/fcm/v1/projects/../projects/bookora-app/messages:send", "", FCM_PROJECT],
+    ["POST", "/fcm/v1/projects/bookora-app%2Fx/messages:send", "", FCM_PROJECT],
+    ["POST", "/fcm/v1/projects/BOOKORA-APP/messages:send", "", "BOOKORA-APP"],
+  ];
+  for (const [method, path, search, project] of bad) {
+    assertEquals(
+      resolveFcmTarget(method, path, search, project),
+      null,
+      `${method} ${path}${search}`,
+    );
+  }
+});
+
+Deno.test("isFcmTokenBody admits only a jwt-bearer grant with one assertion", () => {
+  assert(isFcmTokenBody(FCM_TOKEN_BODY));
+  assert(
+    isFcmTokenBody(
+      "assertion=eyJ.eyJ.sig_-x&grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer",
+    ),
+  );
+  for (
+    const bad of [
+      "",
+      "grant_type=refresh_token&refresh_token=x",
+      `${FCM_TOKEN_BODY}&scope=x`,
+      "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer",
+      "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=a.b",
+      "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=a..c",
+      "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=a.b.c.d",
+      "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=a.b%2B.c",
+      `${FCM_TOKEN_BODY}&assertion=d.e.f`,
+      JSON.stringify({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion: "a.b.c",
+      }),
+    ]
+  ) {
+    assertEquals(isFcmTokenBody(bad), false, bad);
+  }
+});
+
+Deno.test("/fcm/token forwards only a jwt-bearer grant to oauth2.googleapis.com", async () => {
+  const stub = stubFetch(() =>
+    new Response(JSON.stringify({ access_token: "ya29.x", expires_in: 3599 }), {
+      status: 200,
+      headers: { "content-type": "application/json", "set-cookie": "a=1" },
+    })
+  );
+  try {
+    const res = await handleRequest(
+      fcm("/fcm/token", {
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          authorization: "Bearer should-not-travel",
+          cookie: "s=1",
+          "x-forwarded-for": "1.2.3.4",
+        },
+        body: FCM_TOKEN_BODY,
+      }),
+      env(FCM_ENV),
+    );
+    assertEquals(res.status, 200);
+    assertEquals(stub.captured.length, 1);
+    const sent = stub.captured[0];
+    assertEquals(sent.url, "https://oauth2.googleapis.com/token");
+    assertEquals(sent.init.method, "POST");
+    assertEquals(sent.init.redirect, "manual");
+    const headers = new Headers(sent.init.headers);
+    assertEquals([...headers.keys()].sort(), ["content-type"]);
+    assertEquals(new TextDecoder().decode(sent.init.body as ArrayBuffer), FCM_TOKEN_BODY);
+    assertEquals(res.headers.get("x-fcm-upstream"), "1");
+    assertEquals(res.headers.get("set-cookie"), null);
+    assertEquals((await res.json()).access_token, "ya29.x");
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm/token refuses a refresh_token grant, a third param, a JSON body", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    for (
+      const body of [
+        "grant_type=refresh_token&refresh_token=x",
+        `${FCM_TOKEN_BODY}&scope=x`,
+        JSON.stringify({
+          grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+          assertion: "a.b.c",
+        }),
+      ]
+    ) {
+      const res = await handleRequest(
+        fcm("/fcm/token", {
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body,
+        }),
+        env(FCM_ENV),
+      );
+      assertEquals(res.status, 400, body);
+      assertEquals((await res.json()).error.code, "fcm_body_refused");
+      assertEquals(res.headers.get("x-fcm-upstream"), null);
+    }
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm send goes to the pinned project only", async () => {
+  const stub = stubFetch(() =>
+    new Response(JSON.stringify({ name: "projects/bookora-app/messages/1" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })
+  );
+  try {
+    const ok = await handleRequest(fcmSend(FCM_OK), env(FCM_ENV));
+    assertEquals(ok.status, 200);
+    assertEquals(stub.captured.length, 1);
+    assertEquals(
+      stub.captured[0].url,
+      "https://fcm.googleapis.com/v1/projects/bookora-app/messages:send",
+    );
+    assertEquals(ok.headers.get("x-fcm-upstream"), "1");
+
+    const other = await handleRequest(
+      fcm("/fcm/v1/projects/other-app/messages:send", {
+        headers: { authorization: "Bearer ya29.token", "content-type": "application/json" },
+        body: JSON.stringify(FCM_OK),
+      }),
+      env(FCM_ENV),
+    );
+    assertEquals(other.status, 404);
+    assertEquals((await other.json()).error.code, "unknown_path");
+    assertEquals(stub.captured.length, 1);
+
+    const unsets: Record<string, string>[] = [{ PROXY_SECRET: SECRET }, {
+      PROXY_SECRET: SECRET,
+      FCM_PROJECT_ID: " ",
+    }];
+    for (const unset of unsets) {
+      const res = await handleRequest(fcmSend(FCM_OK), env(unset));
+      assertEquals(res.status, 503);
+      assertEquals((await res.json()).error.code, "fcm_not_configured");
+      const token = await handleRequest(
+        fcm("/fcm/token", { body: FCM_TOKEN_BODY }),
+        env(unset),
+      );
+      assertEquals(token.status, 503);
+    }
+    assertEquals(stub.captured.length, 1);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm refuses GET, a query string, /fcm/v1/projects/x/messages, /fcm/v1/projects/x/messages:send/..", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    const cases: Array<[string, string]> = [
+      ["GET", "/fcm/token"],
+      ["GET", FCM_SEND_PATH],
+      ["PUT", FCM_SEND_PATH],
+      ["POST", "/fcm/token?x=1"],
+      ["POST", `${FCM_SEND_PATH}?validate_only=true`],
+      ["POST", "/fcm/v1/projects/bookora-app/messages"],
+      ["POST", "/fcm/v1/projects/bookora-app/messages:send/.."],
+      ["POST", "/fcm/v1/projects/bookora-app%2F..%2Fx/messages:send"],
+      ["POST", "/fcm/v1/projects/bookora-app/messages:batchSend"],
+      ["POST", "/fcm/send"],
+      ["POST", "/fcm/"],
+    ];
+    for (const [method, path] of cases) {
+      const res = await handleRequest(
+        fcm(path, {
+          method,
+          headers: { authorization: "Bearer ya29.token", "content-type": "application/json" },
+          body: JSON.stringify(FCM_OK),
+        }),
+        env(FCM_ENV),
+      );
+      assertEquals(res.status, 404, `${method} ${path}`);
+      assertEquals((await res.json()).error.code, "unknown_path");
+    }
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm send needs Authorization and forwards only authorization + content-type", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    const missing = await handleRequest(
+      fcm(FCM_SEND_PATH, {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(FCM_OK),
+      }),
+      env(FCM_ENV),
+    );
+    assertEquals(missing.status, 401);
+    assertEquals((await missing.json()).error.code, "missing_authorization");
+    assertEquals(stub.captured.length, 0);
+
+    const res = await handleRequest(
+      fcmSend(FCM_OK, { cookie: "s=1", "x-forwarded-for": "1.2.3.4", "x-extra": "no" }),
+      env(FCM_ENV),
+    );
+    assertEquals(res.status, 200);
+    assertEquals(
+      stub.captured[0].url,
+      "https://fcm.googleapis.com/v1/projects/bookora-app/messages:send",
+    );
+    const headers = new Headers(stub.captured[0].init.headers);
+    assertEquals([...headers.keys()].sort(), ["authorization", "content-type"]);
+    assertEquals(headers.get("authorization"), "Bearer ya29.token");
+    assertEquals(stub.captured[0].init.redirect, "manual");
+    assertEquals(
+      JSON.parse(new TextDecoder().decode(stub.captured[0].init.body as ArrayBuffer)),
+      FCM_OK,
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("isFcmMessageBody admits the closed shape only", () => {
+  assert(isFcmMessageBody(FCM_OK));
+  assert(isFcmMessageBody({ message: { token: "t", data: { k: "c8", i: "x" } } }));
+  for (
+    const bad of [
+      null,
+      "x",
+      [],
+      {},
+      { message: null },
+      { message: [] },
+      { message: { ...FCM_OK.message, token: 1 } },
+      { message: { ...FCM_OK.message, notification: { title: "a", body: "b", image: "u" } } },
+      { message: { ...FCM_OK.message, notification: { title: 1 } } },
+      { message: { ...FCM_OK.message, android: { ...FCM_OK.message.android, collapse_key: "x" } } },
+      { message: { ...FCM_OK.message, android: { ...FCM_OK.message.android, priority: "high" } } },
+      { message: { ...FCM_OK.message, android: { collapse_key: "bk-updates", notification: {} } } },
+      {
+        message: {
+          ...FCM_OK.message,
+          android: { collapse_key: "bk-updates", notification: { channel_id: "other" } },
+        },
+      },
+      { message: { ...FCM_OK.message, data: { k: "p1" } } },
+      { message: { ...FCM_OK.message, data: { k: "p9", i: "x" } } },
+      { message: { ...FCM_OK.message, data: { k: "p1", i: "" } } },
+      { message: { ...FCM_OK.message, data: { k: "p1", i: "a".repeat(65) } } },
+      { message: { ...FCM_OK.message, data: { k: "p1", i: "a b" } } },
+      { message: { ...FCM_OK.message, data: { k: "p1", i: 5 } } },
+      { message: { ...FCM_OK.message, apns: {} } },
+      { message: { ...FCM_OK.message, webpush: {} } },
+    ]
+  ) {
+    assertEquals(isFcmMessageBody(bad), false, JSON.stringify(bad));
+  }
+});
+
+Deno.test("/fcm refuses a message with a key outside the closed list", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  const ok = FCM_OK;
+  try {
+    for (
+      const bad of [
+        { message: { ...ok.message, data: { k: "p1", i: "x", phase: "LUTEAL" } } },
+        {
+          message: {
+            ...ok.message,
+            android: {
+              ...ok.message.android,
+              notification: { channel_id: "updates_v1", tag: "t" },
+            },
+          },
+        },
+        { message: { ...ok.message, topic: "all" } },
+        { message: ok.message, validate_only: true },
+        { message: { ...ok.message, data: { k: "period", i: "x" } } },
+      ]
+    ) {
+      const res = await handleRequest(fcmSend(bad), env(FCM_ENV));
+      assertEquals(res.status, 400, JSON.stringify(bad));
+      assertEquals((await res.json()).error.code, "fcm_body_refused");
+    }
+    const notJson = await handleRequest(
+      fcm(FCM_SEND_PATH, {
+        headers: { authorization: "Bearer ya29.token", "content-type": "application/json" },
+        body: "{not json",
+      }),
+      env(FCM_ENV),
+    );
+    assertEquals(notJson.status, 400);
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm passes a 404 UNREGISTERED and a 429's retry-after through, marked upstream", async () => {
+  const unregistered = JSON.stringify({
+    error: { code: 404, status: "NOT_FOUND", details: [{ errorCode: "UNREGISTERED" }] },
+  });
+  const gone = stubFetch(() =>
+    new Response(unregistered, { status: 404, headers: { "content-type": "application/json" } })
+  );
+  try {
+    const res = await handleRequest(fcmSend(FCM_OK), env(FCM_ENV));
+    assertEquals(res.status, 404);
+    assertEquals(res.headers.get("x-fcm-upstream"), "1");
+    assertEquals(res.headers.get("content-type"), "application/json");
+    assertEquals(await res.text(), unregistered);
+  } finally {
+    gone.restore();
+  }
+  const busy = stubFetch(() =>
+    new Response("{}", { status: 429, headers: { "retry-after": "30", "x-other": "no" } })
+  );
+  try {
+    const res = await handleRequest(fcmSend(FCM_OK), env(FCM_ENV));
+    assertEquals(res.status, 429);
+    assertEquals(res.headers.get("x-fcm-upstream"), "1");
+    assertEquals(res.headers.get("retry-after"), "30");
+    assertEquals(res.headers.get("x-other"), null);
+  } finally {
+    busy.restore();
+  }
+});
+
+Deno.test("/fcm refuses a body over 4 KiB, declared or read", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    const big = JSON.stringify({ message: { token: "t".repeat(5000) } });
+    const declared = await handleRequest(fcmSend(JSON.parse(big)), env(FCM_ENV));
+    assertEquals(declared.status, 413);
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(3 * 1024));
+        c.enqueue(new Uint8Array(2 * 1024));
+        c.close();
+      },
+    });
+    const read = await handleRequest(
+      fcm("/fcm/token", { body: stream }),
+      env(FCM_ENV),
+    );
+    assertEquals(read.status, 413);
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm returns an upstream redirect instead of following it", async () => {
+  const stub = stubFetch(() =>
+    new Response(null, { status: 302, headers: { location: "https://evil.example/x" } })
+  );
+  try {
+    const res = await handleRequest(fcmSend(FCM_OK), env(FCM_ENV));
+    assertEquals(res.status, 302);
+    assertEquals(res.headers.get("location"), null);
+    assertEquals(res.headers.get("x-fcm-upstream"), "1");
+    assertEquals(stub.captured.length, 1);
+    assertEquals(stub.captured[0].init.redirect, "manual");
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("an unreachable FCM host becomes a 502 without the upstream marker", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch =
+    (() => Promise.reject(new Error("connect failed device-token-123"))) as typeof fetch;
+  try {
+    const res = await handleRequest(fcmSend(FCM_OK), env(FCM_ENV));
+    assertEquals(res.status, 502);
+    assertEquals(res.headers.get("x-fcm-upstream"), null);
+    const text = await res.text();
+    assert(!text.includes("device-token-123"));
+  } finally {
+    globalThis.fetch = original;
+  }
 });

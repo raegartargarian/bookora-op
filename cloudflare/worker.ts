@@ -2,7 +2,8 @@
  * Cloudflare Workers entrypoint of the relay, at `https://ai.bookoracloud.ir`
  * (`wrangler.toml` next to this file): the backend's fallback when it cannot
  * reach api.openai.com directly. Its `/v1/*` goes on to the Deno relay
- * (`OPENAI_UPSTREAM`); Telegram, Zernio, /fetch and /webpush are served here.
+ * (`OPENAI_UPSTREAM`); Telegram, Zernio, /fetch, /webpush and /fcm are served
+ * here (`/fcm` needs the `FCM_PROJECT_ID` var).
  *
  * There is ONE relay implementation: `handleRequest` from `deno/main.ts`.
  * This file only adapts the platform: Worker bindings become an `EnvSource`,

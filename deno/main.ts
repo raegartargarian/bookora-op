@@ -44,6 +44,8 @@
  *   - FETCH_MAX_BODY_BYTES optional cap for `/fetch` responses (default 15 MiB)
  *   - TELEGRAM_MAX_BODY_BYTES optional cap for `/telegram/*` uploads (default 10 MiB)
  *   - WEBPUSH_MAX_BODY_BYTES optional cap for `/webpush` bodies (default 8192)
+ *   - FCM_PROJECT_ID      the one Firebase project `/fcm/*` may send for; unset,
+ *                         the FCM route answers 503 `fcm_not_configured`
  *   - REALTIME_MAX_SECONDS optional cap on one `/v1/realtime` WebSocket session
  *                         (default 1800). ALLOWED_MODELS must admit the phone
  *                         assistant's model too, e.g. `gpt-realtime*`.
@@ -368,6 +370,224 @@ async function relayZernio(request: Request, url: URL, env: EnvSource): Promise<
     const value = upstream.headers.get(name);
     if (value) out.set(name, value);
   }
+  return new Response(upstream.body, { status: upstream.status, headers: out });
+}
+
+/**
+ * ── FCM (patient app push) ───────────────────────────────────────────────────
+ *
+ * The patient app's notifications go out through Firebase Cloud Messaging,
+ * which the VPS cannot reach. Two method + path pairs only (`FCM_PATHS`):
+ *
+ *   POST /fcm/token                                  ──▶  https://oauth2.googleapis.com/token
+ *   POST /fcm/v1/projects/<id>/messages:send         ──▶  https://fcm.googleapis.com/v1/projects/<id>/messages:send
+ *
+ * Behind the same `x-proxy-secret`, and narrower still: ONE pinned project
+ * (`FCM_PROJECT_ID`; another project's segment is 404, unset is 503
+ * `fcm_not_configured`), no query string, no dot segment or encoded slash. The
+ * token call must be a jwt-bearer grant (`isFcmTokenBody`: exactly
+ * `grant_type` + `assertion`) and the send call the closed message shape
+ * (`isFcmMessageBody`: `token`, `notification` title/body, the fixed Android
+ * collapse key and channel, and `data` of exactly `k` + `i`) — anything else is
+ * 400 `fcm_body_refused` before any upstream call, so nothing about a person's
+ * cycle can ride this route. No key is stored here: the service account's
+ * signed assertion and the access token travel from the backend, the latter in
+ * `Authorization` on the send call (401 without it). Only `content-type` (and
+ * `authorization` on send) go upstream; redirects are passed back, never
+ * followed. Every answer that came from Google carries `x-fcm-upstream: 1`, so
+ * the backend never drops a device on the relay's own refusal. Body cap 4 KiB,
+ * declared and read. Nothing here is logged.
+ */
+export const FCM_PATHS: ReadonlyArray<
+  { method: "POST"; pattern: RegExp; upstream: "token" | "send" }
+> = [
+  { method: "POST", pattern: /^\/fcm\/token$/, upstream: "token" },
+  {
+    method: "POST",
+    pattern: /^\/fcm\/v1\/projects\/([a-z0-9-]{6,30})\/messages:send$/,
+    upstream: "send",
+  },
+];
+export const FCM_MESSAGE_KEYS = ["token", "notification", "android", "data"];
+export const FCM_DATA_KEYS = ["k", "i"];
+const FCM_NOTIFICATION_KEYS = ["title", "body"];
+const FCM_ANDROID_KEYS = ["collapse_key", "notification"];
+const FCM_COLLAPSE_KEY = "bk-updates";
+const FCM_CHANNEL = "updates_v1";
+const FCM_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const FCM_SEND_ORIGIN = "https://fcm.googleapis.com";
+const FCM_JWT_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+const FCM_MAX_BODY_BYTES = 4096;
+const FCM_PROJECT_PATTERN = /^[a-z0-9-]{6,30}$/;
+
+/** The upstream of an allowed FCM call, or null for anything else. */
+export function resolveFcmTarget(
+  method: string,
+  pathname: string,
+  search: string,
+  projectId: string | undefined,
+): { kind: "token" | "send"; url: string } | null {
+  if (method !== "POST" || search !== "") return null;
+  if (typeof projectId !== "string" || !FCM_PROJECT_PATTERN.test(projectId)) return null;
+  // Never a dot segment or an encoded slash/dot/backslash, whatever a pattern would say.
+  if (/(^|\/)\.\.?(\/|$)/.test(pathname) || /%|\\/.test(pathname)) return null;
+  for (const pair of FCM_PATHS) {
+    const match = pair.pattern.exec(pathname);
+    if (!match || method !== pair.method) continue;
+    if (pair.upstream === "token") return { kind: "token", url: FCM_TOKEN_URL };
+    if (!safeEqual(match[1], projectId)) return null;
+    return { kind: "send", url: `${FCM_SEND_ORIGIN}/v1/projects/${projectId}/messages:send` };
+  }
+  return null;
+}
+
+/** Form-encoded, exactly `grant_type` (jwt-bearer) and `assertion` (three base64url segments). */
+export function isFcmTokenBody(text: string): boolean {
+  const pairs = text.split("&");
+  if (pairs.length !== 2) return false;
+  const seen = new Map<string, string>();
+  for (const pair of pairs) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) return false;
+    let name: string;
+    let value: string;
+    try {
+      name = decodeURIComponent(pair.slice(0, eq));
+      value = decodeURIComponent(pair.slice(eq + 1));
+    } catch {
+      return false;
+    }
+    if (seen.has(name)) return false;
+    seen.set(name, value);
+  }
+  if (seen.size !== 2 || seen.get("grant_type") !== FCM_JWT_GRANT) return false;
+  const assertion = seen.get("assertion");
+  return typeof assertion === "string" &&
+    /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(assertion);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function onlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every((key) => allowed.includes(key));
+}
+
+function stringLeaves(value: Record<string, unknown>): boolean {
+  return Object.values(value).every((leaf) => typeof leaf === "string");
+}
+
+/** `{ message }` only, in the closed shape; every leaf a string. */
+export function isFcmMessageBody(json: unknown): boolean {
+  if (!isPlainObject(json) || !onlyKeys(json, ["message"])) return false;
+  const message = json.message;
+  if (!isPlainObject(message) || !onlyKeys(message, FCM_MESSAGE_KEYS)) return false;
+  if (typeof message.token !== "string" || message.token.length === 0) return false;
+  if ("notification" in message) {
+    const n = message.notification;
+    if (!isPlainObject(n) || !onlyKeys(n, FCM_NOTIFICATION_KEYS) || !stringLeaves(n)) return false;
+  }
+  if ("android" in message) {
+    const a = message.android;
+    if (!isPlainObject(a) || !onlyKeys(a, FCM_ANDROID_KEYS)) return false;
+    if (a.collapse_key !== FCM_COLLAPSE_KEY) return false;
+    const an = a.notification;
+    if (!isPlainObject(an) || Object.keys(an).length !== 1 || an.channel_id !== FCM_CHANNEL) {
+      return false;
+    }
+  }
+  if ("data" in message) {
+    const d = message.data;
+    if (!isPlainObject(d) || Object.keys(d).length !== FCM_DATA_KEYS.length) return false;
+    if (!onlyKeys(d, FCM_DATA_KEYS) || !stringLeaves(d)) return false;
+    if (!/^[pc][1-8]$/.test(d.k as string) || !/^[A-Za-z0-9_-]{1,64}$/.test(d.i as string)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function relayFcm(request: Request, url: URL, env: EnvSource): Promise<Response> {
+  const raw = env.get("FCM_PROJECT_ID")?.trim();
+  const projectId = raw && FCM_PROJECT_PATTERN.test(raw) ? raw : undefined;
+  const target = resolveFcmTarget(request.method, url.pathname, url.search, projectId);
+  if (!target) {
+    const shapeOnly = request.method === "POST" && url.search === "" &&
+      FCM_PATHS.some((pair) => pair.pattern.test(url.pathname));
+    if (!projectId && shapeOnly) {
+      return apiError(503, "This relay has no FCM project configured.", "fcm_not_configured");
+    }
+    return apiError(404, "Not an allowed FCM call.", "unknown_path");
+  }
+  if (target.kind === "send" && !request.headers.get("authorization")) {
+    return apiError(
+      401,
+      "Missing Authorization header. This proxy stores no key; the caller must send it.",
+      "missing_authorization",
+      "invalid_request_error",
+    );
+  }
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > FCM_MAX_BODY_BYTES) {
+    return apiError(413, `Request body exceeds ${FCM_MAX_BODY_BYTES} bytes.`, "payload_too_large");
+  }
+  const body = await readCapped(request, FCM_MAX_BODY_BYTES);
+  if (body === "too_large") {
+    return apiError(413, `Request body exceeds ${FCM_MAX_BODY_BYTES} bytes.`, "payload_too_large");
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+  } catch {
+    return apiError(400, "Not an allowed FCM request body.", "fcm_body_refused");
+  }
+  let allowed = false;
+  if (target.kind === "token") {
+    allowed = isFcmTokenBody(text);
+  } else {
+    try {
+      allowed = isFcmMessageBody(JSON.parse(text));
+    } catch {
+      allowed = false;
+    }
+  }
+  if (!allowed) {
+    return apiError(400, "Not an allowed FCM request body.", "fcm_body_refused");
+  }
+  const headers = new Headers();
+  const forwarded = target.kind === "send" ? ["authorization", "content-type"] : ["content-type"];
+  for (const name of forwarded) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const timeoutMs = positiveInt(env.get("UPSTREAM_TIMEOUT_MS"), DEFAULT_TIMEOUT_MS);
+  let upstream: Response;
+  try {
+    upstream = await fetch(target.url, {
+      method: "POST",
+      headers,
+      body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    // Never the error's message: it may carry a device token.
+    const timedOut = (err as Error).name === "TimeoutError";
+    return apiError(
+      timedOut ? 504 : 502,
+      timedOut ? `FCM did not respond within ${timeoutMs}ms.` : "FCM upstream unreachable.",
+      timedOut ? "upstream_timeout" : "upstream_unreachable",
+    );
+  }
+  // The marker: this status is Google's own, never the relay's.
+  const out = new Headers({ "cache-control": "no-store", "x-fcm-upstream": "1" });
+  const contentType = upstream.headers.get("content-type");
+  if (contentType) out.set("content-type", contentType);
+  const retryAfter = upstream.headers.get("retry-after");
+  if (retryAfter) out.set("retry-after", retryAfter);
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
@@ -1057,6 +1277,8 @@ export async function handleRequest(
   if (url.pathname.startsWith("/zernio/")) {
     return relayZernio(request, url, env);
   }
+  // Before the `/v1/` fall-through: `/fcm/v1/…` contains `/v1/` too.
+  if (url.pathname.startsWith("/fcm/")) return relayFcm(request, url, env);
   if (url.pathname === "/fetch") {
     return relayFetch(request, url, env);
   }
