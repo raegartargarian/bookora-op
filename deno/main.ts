@@ -544,17 +544,27 @@ async function relayFcm(request: Request, url: URL, env: EnvSource): Promise<Res
   } catch {
     return apiError(400, "Not an allowed FCM request body.", "fcm_body_refused");
   }
-  let allowed = false;
+  // What goes upstream is re-encoded from what was checked, never the raw
+  // bytes: a duplicate key is read last-wins here and might be read
+  // first-wins by Google.
+  let checked: string | null = null;
   if (target.kind === "token") {
-    allowed = isFcmTokenBody(text);
+    if (isFcmTokenBody(text)) {
+      const params = new URLSearchParams(text);
+      checked = new URLSearchParams([
+        ["grant_type", params.get("grant_type") ?? ""],
+        ["assertion", params.get("assertion") ?? ""],
+      ]).toString();
+    }
   } else {
     try {
-      allowed = isFcmMessageBody(JSON.parse(text));
+      const parsed: unknown = JSON.parse(text);
+      if (isFcmMessageBody(parsed)) checked = JSON.stringify(parsed);
     } catch {
-      allowed = false;
+      checked = null;
     }
   }
-  if (!allowed) {
+  if (checked === null) {
     return apiError(400, "Not an allowed FCM request body.", "fcm_body_refused");
   }
   const headers = new Headers();
@@ -569,7 +579,7 @@ async function relayFcm(request: Request, url: URL, env: EnvSource): Promise<Res
     upstream = await fetch(target.url, {
       method: "POST",
       headers,
-      body,
+      body: checked,
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -1277,8 +1287,11 @@ export async function handleRequest(
   if (url.pathname.startsWith("/zernio/")) {
     return relayZernio(request, url, env);
   }
-  // Before the `/v1/` fall-through: `/fcm/v1/…` contains `/v1/` too.
-  if (url.pathname.startsWith("/fcm/")) return relayFcm(request, url, env);
+  // Before the `/v1/` fall-through: `/fcm/v1/…` contains `/v1/` too. Loose on
+  // purpose: any `fcm` segment, any case, any slashes (`//fcm/…` is what a base
+  // URL ending in `/` makes) lands in relayFcm, whose exact patterns 404 the
+  // variant, so a Google bearer token never reaches api.openai.com.
+  if (/(^|\/)fcm(\/|$)/i.test(url.pathname)) return relayFcm(request, url, env);
   if (url.pathname === "/fetch") {
     return relayFetch(request, url, env);
   }

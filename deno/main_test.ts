@@ -1770,7 +1770,7 @@ Deno.test("/fcm/token forwards only a jwt-bearer grant to oauth2.googleapis.com"
     assertEquals(sent.init.redirect, "manual");
     const headers = new Headers(sent.init.headers);
     assertEquals([...headers.keys()].sort(), ["content-type"]);
-    assertEquals(new TextDecoder().decode(sent.init.body as ArrayBuffer), FCM_TOKEN_BODY);
+    assertEquals(sent.init.body, FCM_TOKEN_BODY);
     assertEquals(res.headers.get("x-fcm-upstream"), "1");
     assertEquals(res.headers.get("set-cookie"), null);
     assertEquals((await res.json()).access_token, "ya29.x");
@@ -1919,7 +1919,7 @@ Deno.test("/fcm send needs Authorization and forwards only authorization + conte
     assertEquals(headers.get("authorization"), "Bearer ya29.token");
     assertEquals(stub.captured[0].init.redirect, "manual");
     assertEquals(
-      JSON.parse(new TextDecoder().decode(stub.captured[0].init.body as ArrayBuffer)),
+      JSON.parse(stub.captured[0].init.body as string),
       FCM_OK,
     );
   } finally {
@@ -2085,5 +2085,90 @@ Deno.test("an unreachable FCM host becomes a 502 without the upstream marker", a
     assert(!text.includes("device-token-123"));
   } finally {
     globalThis.fetch = original;
+  }
+});
+
+Deno.test("/fcm case and slash variants are refused, never sent to OpenAI", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    for (
+      const path of [
+        `/${FCM_SEND_PATH}`,
+        "/FCM/v1/projects/bookora-app/messages:send",
+        "/FCM/token",
+        "/Fcm/token",
+        "/x/fcm/v1/projects/bookora-app/messages:send",
+        "/fcm",
+      ]
+    ) {
+      const res = await handleRequest(
+        fcm(path, {
+          headers: { authorization: "Bearer ya29.token", "content-type": "application/json" },
+          body: JSON.stringify(FCM_OK),
+        }),
+        env(FCM_ENV),
+      );
+      assertEquals(res.status, 404, path);
+      assertEquals((await res.json()).error.code, "unknown_path");
+    }
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm forwards the checked shape, not the raw bytes (duplicate keys)", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    const smuggled =
+      '{"message":{"token":"t","data":{"k":"p1","i":"x","phase":"L"},"data":{"k":"p1","i":"x"}}}';
+    const res = await handleRequest(
+      fcm(FCM_SEND_PATH, {
+        headers: { authorization: "Bearer ya29.token", "content-type": "application/json" },
+        body: smuggled,
+      }),
+      env(FCM_ENV),
+    );
+    assertEquals(res.status, 200);
+    assertEquals(
+      stub.captured[0].init.body,
+      '{"message":{"token":"t","data":{"k":"p1","i":"x"}}}',
+    );
+    const reversed =
+      '{"message":{"token":"t","data":{"k":"p1","i":"x"},"data":{"k":"p1","i":"x","phase":"L"}}}';
+    const refused = await handleRequest(
+      fcm(FCM_SEND_PATH, {
+        headers: { authorization: "Bearer ya29.token", "content-type": "application/json" },
+        body: reversed,
+      }),
+      env(FCM_ENV),
+    );
+    assertEquals(refused.status, 400);
+    const token = await handleRequest(
+      fcm("/fcm/token", {
+        body: "assertion=a.b.c&grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer",
+      }),
+      env(FCM_ENV),
+    );
+    assertEquals(token.status, 200);
+    assertEquals(stub.captured[1].init.body, FCM_TOKEN_BODY);
+    assertEquals(stub.captured.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm refuses a declared content-length over 4 KiB with a small body", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    const res = await handleRequest(
+      fcmSend(FCM_OK, { "content-length": "5000" }),
+      env(FCM_ENV),
+    );
+    assertEquals(res.status, 413);
+    assertEquals((await res.json()).error.code, "payload_too_large");
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
   }
 });
