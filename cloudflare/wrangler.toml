@@ -15,5 +15,7 @@ routes = [{ pattern = "ai.bookoracloud.ir", custom_domain = true }]
 # release, see README «FCM release steps»).
 [vars]
 OPENAI_UPSTREAM = "https://bookora-op.raegartargarian.deno.net"
+# Firebase project «Bookora»: the one project /fcm/v1/projects/<id>/messages:send accepts.
+FCM_PROJECT_ID = "bookora-fb8f0"
 
 # Secrets (never here): PROXY_SECRET, ALLOWED_MODELS — `npx wrangler secret put <NAME>`.

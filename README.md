@@ -552,10 +552,10 @@ Worker's egress, the answer is a second Worker var, not a change to the backend.
 ### FCM release steps (the owner, at the batch release — never during development)
 
 1. `git subtree push --prefix=openai-proxy proxy main`.
-2. From `openai-proxy/deno`:
-   `deno deploy env add FCM_PROJECT_ID <id> --org raegartargarian --app bookora-op`, then
-   `deno deploy --org raegartargarian --app bookora-op --prod --json --non-interactive`.
-3. From `openai-proxy/cloudflare`: add `FCM_PROJECT_ID = "<id>"` under `[vars]` in
-   `wrangler.toml`, then `npx wrangler deploy`.
+2. From `openai-proxy/deno`: `deno deploy --org raegartargarian --app bookora-op --prod --json --non-interactive`
+   (`FCM_PROJECT_ID=bookora-fb8f0` is already set on the app, 2026-12-11; an env change only
+   takes effect with this redeploy).
+3. From `openai-proxy/cloudflare`: `npx wrangler deploy` (`FCM_PROJECT_ID = "bookora-fb8f0"` is
+   already under `[vars]` in `wrangler.toml`).
 4. Verify: `curl -s -X POST -H "x-proxy-secret: …" https://ai.bookoracloud.ir/fcm/v1/projects/<id>/messages:send`
    → 401 `missing_authorization` (the route is live, nothing was sent).
