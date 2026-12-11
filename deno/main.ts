@@ -374,9 +374,10 @@ async function relayZernio(request: Request, url: URL, env: EnvSource): Promise<
 }
 
 /**
- * ── FCM (patient app push) ───────────────────────────────────────────────────
+ * ── FCM (app push) ───────────────────────────────────────────────────────────
  *
- * The patient app's notifications go out through Firebase Cloud Messaging,
+ * Every app push category, both Bookora apps, one pinned project, a closed
+ * shape. The notifications go out through Firebase Cloud Messaging,
  * which the VPS cannot reach. Two method + path pairs only (`FCM_PATHS`):
  *
  *   POST /fcm/token                                  ──▶  https://oauth2.googleapis.com/token
@@ -387,8 +388,10 @@ async function relayZernio(request: Request, url: URL, env: EnvSource): Promise<
  * `fcm_not_configured`), no query string, no dot segment or encoded slash. The
  * token call must be a jwt-bearer grant (`isFcmTokenBody`: exactly
  * `grant_type` + `assertion`) and the send call the closed message shape
- * (`isFcmMessageBody`: `token`, `notification` title/body, the fixed Android
- * collapse key and channel, and `data` of exactly `k` + `i`) — anything else is
+ * (`isFcmMessageBody`: `token`, `notification` title/body of 1–40 / 1–160
+ * characters, the Android collapse key and channel the code's category owns,
+ * and `data` of exactly `k` (a known code) + `i` (a 22-character opaque id);
+ * every block is required) — anything else is
  * 400 `fcm_body_refused` before any upstream call, so nothing about a person's
  * cycle can ride this route. No key is stored here: the service account's
  * signed assertion and the access token travel from the backend, the latter in
@@ -412,8 +415,92 @@ export const FCM_MESSAGE_KEYS = ["token", "notification", "android", "data"];
 export const FCM_DATA_KEYS = ["k", "i"];
 const FCM_NOTIFICATION_KEYS = ["title", "body"];
 const FCM_ANDROID_KEYS = ["collapse_key", "notification"];
-const FCM_COLLAPSE_KEY = "bk-updates";
-const FCM_CHANNEL = "updates_v1";
+export const FCM_APP_PUSH_CODES: ReadonlyArray<readonly [string, string]> = [
+  ["p1", "cycle"],
+  ["p2", "cycle"],
+  ["c1", "cycle"],
+  ["c2", "cycle"],
+  ["c3", "cycle"],
+  ["c4", "cycle"],
+  ["c5", "cycle"],
+  ["c6", "cycle"],
+  ["c7", "cycle"],
+  ["c8", "cycle"],
+  ["v1", "visits"],
+  ["v2", "visits"],
+  ["v3", "visits"],
+  ["v4", "visits"],
+  ["v5", "visits"],
+  ["m1", "messages"],
+  ["m2", "messages"],
+  ["m3", "messages"],
+  ["m4", "messages"],
+  ["o1", "club"],
+  ["o2", "club"],
+  ["h1", "habits"],
+  ["h2", "habits"],
+  ["h3", "habits"],
+  ["h4", "habits"],
+  ["b1", "bookora"],
+  ["s1", "bell"],
+];
+/** [code, audience] for every audience a code may go to. */
+export const FCM_CODE_AUDIENCES: ReadonlyArray<readonly [string, string]> = [
+  ["p1", "PATIENT"],
+  ["p2", "PATIENT"],
+  ["c1", "PATIENT"],
+  ["c2", "PATIENT"],
+  ["c3", "PATIENT"],
+  ["c4", "PATIENT"],
+  ["c5", "PATIENT"],
+  ["c6", "PATIENT"],
+  ["c7", "PATIENT"],
+  ["c8", "PATIENT"],
+  ["v1", "PATIENT"],
+  ["v2", "PATIENT"],
+  ["v3", "PATIENT"],
+  ["v4", "PATIENT"],
+  ["v5", "PATIENT"],
+  ["m1", "PATIENT"],
+  ["m2", "PATIENT"],
+  ["m3", "PATIENT"],
+  ["m4", "PATIENT"],
+  ["o1", "PATIENT"],
+  ["o2", "PATIENT"],
+  ["h1", "PATIENT"],
+  ["h2", "PATIENT"],
+  ["h3", "PATIENT"],
+  ["h4", "PATIENT"],
+  ["b1", "PATIENT"],
+  ["b1", "STAFF"],
+  ["s1", "STAFF"],
+];
+/** [audience, category, Android channel]. */
+export const FCM_CHANNELS: ReadonlyArray<readonly [string, string, string]> = [
+  ["PATIENT", "visits", "appointments_v2"],
+  ["PATIENT", "messages", "messages_v1"],
+  ["PATIENT", "club", "offers_v1"],
+  ["PATIENT", "habits", "moments_v1"],
+  ["PATIENT", "bookora", "bookora_v1"],
+  ["PATIENT", "cycle", "updates_v1"],
+  ["STAFF", "bell", "clinic_bell"],
+  ["STAFF", "bookora", "bookora_v1"],
+];
+/** [category, collapse key]. */
+export const FCM_COLLAPSE_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ["cycle", "bk-updates"],
+  ["visits", "bk-visits"],
+  ["messages", "bk-messages"],
+  ["club", "bk-club"],
+  ["habits", "bk-habits"],
+  ["bookora", "bk-bookora"],
+  ["bell", "bk-bell"],
+];
+export const FCM_TITLE_MAX = 40;
+export const FCM_BODY_MAX = 160;
+export const FCM_OPAQUE_ID_LENGTH = 22;
+/** Lower case; matched as substrings of the lower-cased envelope. */
+export const FCM_BANNED_WORDS = ["cycle", "period", "partner", "pregnan", "ovulat", "fertil", "phase", "mood", "چرخه", "پریود", "همراه", "باردار", "تخمک", "بارور", "فاز"];
 const FCM_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const FCM_SEND_ORIGIN = "https://fcm.googleapis.com";
 const FCM_JWT_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -480,34 +567,65 @@ function stringLeaves(value: Record<string, unknown>): boolean {
   return Object.values(value).every((leaf) => typeof leaf === "string");
 }
 
-/** `{ message }` only, in the closed shape; every leaf a string. */
+function fcmCodeCategory(code: string): string | undefined {
+  return FCM_APP_PUSH_CODES.find(([c]) => c === code)?.[1];
+}
+
+/** The code's category owns the collapse key, and the channel is that category's for an audience the code may go to. */
+function fcmPairs(code: string, collapse: string, channel: string): boolean {
+  const category = fcmCodeCategory(code);
+  if (category === undefined) return false;
+  if (!FCM_COLLAPSE_KEYS.some(([c, key]) => c === category && key === collapse)) return false;
+  return FCM_CODE_AUDIENCES.some(([c, aud]) =>
+    c === code && FCM_CHANNELS.some(([a, cat, ch]) => a === aud && cat === category && ch === channel)
+  );
+}
+
+function fcmTextFits(n: Record<string, unknown>): boolean {
+  for (const [field, max] of [["title", FCM_TITLE_MAX], ["body", FCM_BODY_MAX]] as const) {
+    const text = n[field];
+    if (typeof text !== "string") return false;
+    const length = [...text].length; // code points, as the VPS counts chars
+    if (length === 0 || length > max) return false;
+  }
+  return true;
+}
+
+/** `{ message }` only, in the closed shape (v2: every block required, the code, pairing and text judged); every leaf a string. */
 export function isFcmMessageBody(json: unknown): boolean {
   if (!isPlainObject(json) || !onlyKeys(json, ["message"])) return false;
   const message = json.message;
   if (!isPlainObject(message) || !onlyKeys(message, FCM_MESSAGE_KEYS)) return false;
   if (typeof message.token !== "string" || message.token.length === 0) return false;
-  if ("notification" in message) {
-    const n = message.notification;
-    if (!isPlainObject(n) || !onlyKeys(n, FCM_NOTIFICATION_KEYS) || !stringLeaves(n)) return false;
+  const n = message.notification;
+  if (!isPlainObject(n) || !onlyKeys(n, FCM_NOTIFICATION_KEYS) || !stringLeaves(n)) return false;
+  if (!fcmTextFits(n)) return false;
+  const a = message.android;
+  if (!isPlainObject(a) || !onlyKeys(a, FCM_ANDROID_KEYS)) return false;
+  const collapse = a.collapse_key;
+  if (typeof collapse !== "string" || !FCM_COLLAPSE_KEYS.some(([, key]) => key === collapse)) {
+    return false;
   }
-  if ("android" in message) {
-    const a = message.android;
-    if (!isPlainObject(a) || !onlyKeys(a, FCM_ANDROID_KEYS)) return false;
-    if (a.collapse_key !== FCM_COLLAPSE_KEY) return false;
-    const an = a.notification;
-    if (!isPlainObject(an) || Object.keys(an).length !== 1 || an.channel_id !== FCM_CHANNEL) {
-      return false;
-    }
+  const an = a.notification;
+  if (!isPlainObject(an) || Object.keys(an).length !== 1) return false;
+  const channel = an.channel_id;
+  if (typeof channel !== "string" || !FCM_CHANNELS.some(([, , ch]) => ch === channel)) return false;
+  const d = message.data;
+  if (!isPlainObject(d) || Object.keys(d).length !== FCM_DATA_KEYS.length) return false;
+  if (!onlyKeys(d, FCM_DATA_KEYS) || !stringLeaves(d)) return false;
+  const k = d.k as string;
+  const i = d.i as string;
+  if (fcmCodeCategory(k) === undefined) return false;
+  if (i === undefined || i.length !== FCM_OPAQUE_ID_LENGTH || !/^[A-Za-z0-9_-]+$/.test(i)) {
+    return false;
   }
-  if ("data" in message) {
-    const d = message.data;
-    if (!isPlainObject(d) || Object.keys(d).length !== FCM_DATA_KEYS.length) return false;
-    if (!onlyKeys(d, FCM_DATA_KEYS) || !stringLeaves(d)) return false;
-    if (!/^[pc][1-8]$/.test(d.k as string) || !/^[A-Za-z0-9_-]{1,64}$/.test(d.i as string)) {
-      return false;
-    }
-  }
-  return true;
+  if (!fcmPairs(k, collapse, channel)) return false;
+  // Judged without the token and the opaque id (random-looking, no meaning). A
+  // zero-width non-joiner would split «پری‌ود» past a substring match.
+  const judged = JSON.stringify({
+    message: { notification: n, android: a, data: { k } },
+  }).replaceAll("\u200c", "").toLowerCase();
+  return !FCM_BANNED_WORDS.some((word) => judged.includes(word));
 }
 
 async function relayFcm(request: Request, url: URL, env: EnvSource): Promise<Response> {

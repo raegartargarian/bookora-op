@@ -1626,12 +1626,13 @@ const FCM_ENV = { PROXY_SECRET: SECRET, FCM_PROJECT_ID: FCM_PROJECT };
 const FCM_SEND_PATH = `/fcm/v1/projects/${FCM_PROJECT}/messages:send`;
 const FCM_TOKEN_BODY =
   "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=a.b.c";
+const FCM_ID = "a1B2_c-3d4E5f6G7h8I9jK"; // 22 characters
 const FCM_OK = {
   message: {
     token: "device-token-123",
     notification: { title: "بوکورا", body: "یک یادآوری تازه داری" },
     android: { collapse_key: "bk-updates", notification: { channel_id: "updates_v1" } },
-    data: { k: "p1", i: "a1B2_c-3" },
+    data: { k: "p1", i: FCM_ID },
   },
 };
 
@@ -1929,8 +1930,7 @@ Deno.test("/fcm send needs Authorization and forwards only authorization + conte
 
 Deno.test("isFcmMessageBody admits the closed shape only", () => {
   assert(isFcmMessageBody(FCM_OK));
-  assert(isFcmMessageBody({ message: { token: "t", data: { k: "c8", i: "x" } } }));
-  for (
+    for (
     const bad of [
       null,
       "x",
@@ -1951,10 +1951,12 @@ Deno.test("isFcmMessageBody admits the closed shape only", () => {
         },
       },
       { message: { ...FCM_OK.message, data: { k: "p1" } } },
-      { message: { ...FCM_OK.message, data: { k: "p9", i: "x" } } },
+      { message: { ...FCM_OK.message, data: { k: "p9", i: FCM_ID } } },
       { message: { ...FCM_OK.message, data: { k: "p1", i: "" } } },
-      { message: { ...FCM_OK.message, data: { k: "p1", i: "a".repeat(65) } } },
-      { message: { ...FCM_OK.message, data: { k: "p1", i: "a b" } } },
+      { message: { ...FCM_OK.message, data: { k: "p1", i: "a1B2_c-3" } } },
+      { message: { token: "t", data: { k: "c8", i: FCM_ID } } },
+      { message: { ...FCM_OK.message, data: { k: "p1", i: "a".repeat(23) } } },
+      { message: { ...FCM_OK.message, data: { k: "p1", i: "a b".padEnd(22, "x") } } },
       { message: { ...FCM_OK.message, data: { k: "p1", i: 5 } } },
       { message: { ...FCM_OK.message, apns: {} } },
       { message: { ...FCM_OK.message, webpush: {} } },
@@ -1970,7 +1972,7 @@ Deno.test("/fcm refuses a message with a key outside the closed list", async () 
   try {
     for (
       const bad of [
-        { message: { ...ok.message, data: { k: "p1", i: "x", phase: "LUTEAL" } } },
+        { message: { ...ok.message, data: { k: "p1", i: FCM_ID, phase: "LUTEAL" } } },
         {
           message: {
             ...ok.message,
@@ -1982,7 +1984,7 @@ Deno.test("/fcm refuses a message with a key outside the closed list", async () 
         },
         { message: { ...ok.message, topic: "all" } },
         { message: ok.message, validate_only: true },
-        { message: { ...ok.message, data: { k: "period", i: "x" } } },
+        { message: { ...ok.message, data: { k: "period", i: FCM_ID } } },
       ]
     ) {
       const res = await handleRequest(fcmSend(bad), env(FCM_ENV));
@@ -2120,8 +2122,13 @@ Deno.test("/fcm case and slash variants are refused, never sent to OpenAI", asyn
 Deno.test("/fcm forwards the checked shape, not the raw bytes (duplicate keys)", async () => {
   const stub = stubFetch(() => new Response("{}", { status: 200 }));
   try {
-    const smuggled =
-      '{"message":{"token":"t","data":{"k":"p1","i":"x","phase":"L"},"data":{"k":"p1","i":"x"}}}';
+    const m = FCM_OK.message;
+    const tail = `"notification":${JSON.stringify(m.notification)},"android":${
+      JSON.stringify(m.android)
+    }`;
+    const bad = `"data":{"k":"p1","i":"${FCM_ID}","phase":"L"}`;
+    const good = `"data":{"k":"p1","i":"${FCM_ID}"}`;
+    const smuggled = `{"message":{"token":"t",${tail},${bad},${good}}}`;
     const res = await handleRequest(
       fcm(FCM_SEND_PATH, {
         headers: { authorization: "Bearer ya29.token", "content-type": "application/json" },
@@ -2132,10 +2139,9 @@ Deno.test("/fcm forwards the checked shape, not the raw bytes (duplicate keys)",
     assertEquals(res.status, 200);
     assertEquals(
       stub.captured[0].init.body,
-      '{"message":{"token":"t","data":{"k":"p1","i":"x"}}}',
+      `{"message":{"token":"t",${tail},${good}}}`,
     );
-    const reversed =
-      '{"message":{"token":"t","data":{"k":"p1","i":"x"},"data":{"k":"p1","i":"x","phase":"L"}}}';
+    const reversed = `{"message":{"token":"t",${tail},${good},${bad}}}`;
     const refused = await handleRequest(
       fcm(FCM_SEND_PATH, {
         headers: { authorization: "Bearer ya29.token", "content-type": "application/json" },
@@ -2167,6 +2173,154 @@ Deno.test("/fcm refuses a declared content-length over 4 KiB with a small body",
     );
     assertEquals(res.status, 413);
     assertEquals((await res.json()).error.code, "payload_too_large");
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+// --- FCM v2: every app push category -----------------------------------------
+
+import {
+  FCM_APP_PUSH_CODES,
+  FCM_BODY_MAX,
+  FCM_CHANNELS,
+  FCM_CODE_AUDIENCES,
+  FCM_COLLAPSE_KEYS,
+  FCM_TITLE_MAX,
+} from "./main.ts";
+
+function withShape(code: string, channel: string, collapse: string) {
+  return {
+    message: {
+      token: "device-token-123",
+      notification: { title: "بوکورا", body: "یک پیام تازه داری" },
+      android: { collapse_key: collapse, notification: { channel_id: channel } },
+      data: { k: code, i: FCM_ID },
+    },
+  };
+}
+
+function withText(title: string, body: string) {
+  const m = structuredClone(FCM_OK.message);
+  m.notification = { title, body };
+  return { message: m };
+}
+
+Deno.test("/fcm accepts every app push code on its own channel and collapse key", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    assertEquals(FCM_TITLE_MAX, 40);
+    assertEquals(FCM_BODY_MAX, 160);
+    for (const [code, category] of FCM_APP_PUSH_CODES) {
+      const collapse = FCM_COLLAPSE_KEYS.find(([c]) => c === category)![1];
+      const audiences = FCM_CODE_AUDIENCES.filter(([c]) => c === code).map(([, a]) => a);
+      assert(audiences.length > 0, code);
+      for (const aud of audiences) {
+        const channel = FCM_CHANNELS.find(([a, c]) => a === aud && c === category)![2];
+        const body = withShape(code, channel, collapse);
+        assert(isFcmMessageBody(body), `${code} ${aud}`);
+        const res = await handleRequest(fcmSend(body), env(FCM_ENV));
+        assertEquals(res.status, 200, `${code} ${aud}`);
+      }
+    }
+    assertEquals(stub.captured.length, FCM_CODE_AUDIENCES.length);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm refuses a code on another category's channel", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    for (
+      const bad of [
+        withShape("v1", "offers_v1", "bk-visits"),
+        withShape("o1", "offers_v1", "bk-visits"),
+        withShape("s1", "appointments_v2", "bk-bell"),
+        withShape("s1", "bookora_v1", "bk-bell"), // staff bell on a bookora channel
+        withShape("m1", "clinic_bell", "bk-messages"), // patient code on a staff-only channel
+        withShape("b1", "clinic_bell", "bk-bookora"), // b1 is not a bell
+        withShape("zz", "updates_v1", "bk-updates"),
+      ]
+    ) {
+      assertEquals((await handleRequest(fcmSend(bad), env(FCM_ENV))).status, 400);
+    }
+    assertEquals(stub.captured.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm refuses a message missing the notification, android or data block", () => {
+  for (const block of ["notification", "android", "data", "token"]) {
+    const m: Record<string, unknown> = structuredClone(FCM_OK.message);
+    delete m[block];
+    assertEquals(isFcmMessageBody({ message: m }), false, block);
+  }
+  const noChannel = structuredClone(FCM_OK.message) as Record<string, any>;
+  delete noChannel.android.notification;
+  assertEquals(isFcmMessageBody({ message: noChannel }), false);
+  const noCollapse = structuredClone(FCM_OK.message) as Record<string, any>;
+  delete noCollapse.android.collapse_key;
+  assertEquals(isFcmMessageBody({ message: noCollapse }), false);
+});
+
+Deno.test("/fcm refuses a title over 40, a body over 160 or an empty one", () => {
+  assert(isFcmMessageBody(withText("ب".repeat(40), "ب".repeat(160))));
+  // code points, not UTF-16 units
+  assert(isFcmMessageBody(withText("😀".repeat(40), "😀".repeat(160))));
+  for (
+    const [title, body] of [
+      ["ب".repeat(41), "x"],
+      ["x", "ب".repeat(161)],
+      ["😀".repeat(41), "x"],
+      ["", "x"],
+      ["x", ""],
+    ]
+  ) {
+    assertEquals(isFcmMessageBody(withText(title, body)), false, `${title.length}/${body.length}`);
+  }
+});
+
+Deno.test("/fcm refuses a banned word, even split by a zero-width non-joiner", () => {
+  for (const body of ["Your Cycle", "پریود نزدیک است", "پری\u200cود", "همراه شما"]) {
+    assertEquals(isFcmMessageBody(withText("بوکورا", body)), false, body);
+  }
+});
+
+Deno.test("/fcm still accepts Part 7's cycle message unchanged", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    for (const code of ["p1", "p2", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]) {
+      const body = withShape(code, "updates_v1", "bk-updates");
+      assert(isFcmMessageBody(body), code);
+    }
+    const res = await handleRequest(fcmSend(FCM_OK), env(FCM_ENV));
+    assertEquals(res.status, 200);
+    assertEquals(JSON.parse(stub.captured[0].init.body as string), FCM_OK);
+  } finally {
+    stub.restore();
+  }
+});
+
+Deno.test("/fcm still refuses topic, condition, apns, webpush and validate_only", async () => {
+  const stub = stubFetch(() => new Response("{}", { status: 200 }));
+  try {
+    const m = FCM_OK.message;
+    for (
+      const bad of [
+        { message: { ...m, topic: "all" } },
+        { message: { ...m, condition: "'a' in topics" } },
+        { message: { ...m, apns: {} } },
+        { message: { ...m, webpush: {} } },
+        { message: m, validate_only: true },
+      ]
+    ) {
+      const res = await handleRequest(fcmSend(bad), env(FCM_ENV));
+      assertEquals(res.status, 400, JSON.stringify(bad));
+      assertEquals((await res.json()).error.code, "fcm_body_refused");
+    }
     assertEquals(stub.captured.length, 0);
   } finally {
     stub.restore();
