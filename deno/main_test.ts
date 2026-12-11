@@ -2292,6 +2292,32 @@ Deno.test("/fcm refuses a banned word, even split by a zero-width non-joiner", (
   }
 });
 
+Deno.test("a non-cycle code may say the cycle words", () => {
+  for (const code of ["v1", "m1", "s1"]) {
+    const cat = FCM_APP_PUSH_CODES.find(([c]) => c === code)![1];
+    const collapse = FCM_COLLAPSE_KEYS.find(([c]) => c === cat)![1];
+    const aud = FCM_CODE_AUDIENCES.find(([c]) => c === code)![1];
+    const channel = FCM_CHANNELS.find(([a, c]) => a === aud && c === cat)![2];
+    for (const text of ["شماره همراه", "Your Cycle"]) {
+      for (const field of ["title", "body"]) {
+        const b = withShape(code, channel, collapse);
+        (b.message.notification as Record<string, string>)[field] = text;
+        assert(isFcmMessageBody(b), `${code} ${field} ${text}`);
+      }
+    }
+  }
+});
+
+Deno.test("a cycle code with a cycle word is refused", () => {
+  for (const code of ["p1", "p2", "c1", "c8"]) {
+    for (const text of ["همراه", "پریود"]) {
+      const b = withShape(code, "updates_v1", "bk-updates");
+      b.message.notification.body = text;
+      assertEquals(isFcmMessageBody(b), false, `${code} ${text}`);
+    }
+  }
+});
+
 Deno.test("/fcm still accepts Part 7's cycle message unchanged", async () => {
   const stub = stubFetch(() => new Response("{}", { status: 200 }));
   try {

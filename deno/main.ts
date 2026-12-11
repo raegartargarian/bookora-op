@@ -499,7 +499,7 @@ export const FCM_COLLAPSE_KEYS: ReadonlyArray<readonly [string, string]> = [
 export const FCM_TITLE_MAX = 40;
 export const FCM_BODY_MAX = 160;
 export const FCM_OPAQUE_ID_LENGTH = 22;
-/** Lower case; matched as substrings of the lower-cased envelope. */
+/** Lower case; matched as substrings of the lower-cased envelope of a cycle push only. */
 export const FCM_BANNED_WORDS = [
   "cycle", "period", "partner", "pregnan", "ovulat", "fertil", "phase", "mood",
   "چرخه", "پریود", "همراه", "باردار", "تخمک", "بارور", "فاز",
@@ -628,6 +628,8 @@ export function isFcmMessageBody(json: unknown): boolean {
   const judged = JSON.stringify({
     message: { notification: n, android: a, data: { k } },
   }).replaceAll("\u200c", "").toLowerCase();
+  // The word list guards cycle pushes only (by the code's category, owner decision Q11).
+  if (fcmCodeCategory(k) !== "cycle") return true;
   return !FCM_BANNED_WORDS.some((word) => judged.includes(word));
 }
 
