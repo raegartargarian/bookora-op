@@ -519,9 +519,10 @@ Only `deno/main.ts` implements this route — Deno Deploy is the production host
    (`curl -sI https://fcm.googleapis.com https://web.push.apple.com https://updates.push.services.mozilla.com`);
    if they all do, `PATIENT_PUSH_ROUTE=direct` in the remote `.env` skips the relay.
 
-## FCM route (patient app push)
+## FCM route
 
-The patient app's notifications go out through Firebase Cloud Messaging (cycle tracking Part 7).
+Both apps' push notifications (`net.bookora.patient`, `net.bookora.clinic`) go out through Firebase
+Cloud Messaging, one project (`bookora-fb8f0`), every app push category.
 Two method + path pairs only (`FCM_PATHS` in `deno/main.ts`), behind the same `x-proxy-secret`:
 
 - `POST /fcm/token` → `https://oauth2.googleapis.com/token`: the backend's signed service-account
@@ -530,12 +531,16 @@ Two method + path pairs only (`FCM_PATHS` in `deno/main.ts`), behind the same `x
   `content-type` goes upstream.
 - `POST /fcm/v1/projects/<FCM_PROJECT_ID>/messages:send` → the same path on `fcm.googleapis.com`,
   for ONE pinned project. Needs `Authorization` (401 `missing_authorization`); only `authorization`
-  and `content-type` go upstream. The body must be the closed message shape: `{ message }` with
-  `token`, `notification` (`title`, `body`), `android` (`collapse_key` `bk-updates`,
-  `notification` exactly `{ channel_id: "updates_v1" }`) and `data` of exactly `k` (`p1`–`p8`,
-  `c1`–`c8`) and `i`; every leaf a string. No topic, condition, `validate_only`, apns or webpush
-  block. `packages/shared/test/cycle-fcm-relay-parity.spec.ts` holds the relay's key lists equal to
-  `@bookora/shared/cycle` — change both together.
+  and `content-type` go upstream. The body must be the closed message shape, checked by
+  `isFcmMessageBody`: `{ message }` with `token`, `notification` (`title` up to `FCM_TITLE_MAX`,
+  `body` up to `FCM_BODY_MAX`), `android` (`collapse_key` from `FCM_COLLAPSE_KEYS`, `notification`
+  exactly `{ channel_id }` from `FCM_CHANNELS`) and `data` of exactly `k` and `i`. All of
+  `notification`, `android` and `data` are required; every leaf a string. `k` is a code from
+  `FCM_APP_PUSH_CODES` (the exact list, not a pattern) and must sit on its own category's channel
+  and collapse key; `i` is an opaque id of `FCM_OPAQUE_ID_LENGTH` characters. Banned words
+  (`FCM_BANNED_WORDS`) refuse the body. No topic, condition, `validate_only`, apns or webpush
+  block. `packages/shared/test/app-push-relay-parity.spec.ts` holds the relay's lists equal to
+  `@bookora/shared/app-push` — change both together.
 - Any other method, path, project, a query string, a dot segment or an encoded slash is 404
   `unknown_path`; a refused body is 400 `fcm_body_refused`; an unset `FCM_PROJECT_ID` is 503
   `fcm_not_configured`; over 4 KiB (declared or read) is 413. All of these are refused before any
@@ -550,6 +555,8 @@ The Worker serves `/fcm/*` itself (it is not chained to the Deno relay). If Goog
 Worker's egress, the answer is a second Worker var, not a change to the backend.
 
 ### FCM release steps (the owner, at the batch release — never during development)
+
+A redeploy of both hosts (Deno Deploy and the Cloudflare Worker) is needed for this change, because the body check moved; no new env on the relay.
 
 1. `git subtree push --prefix=openai-proxy proxy main`.
 2. From `openai-proxy/deno`: `deno deploy --org raegartargarian --app bookora-op --prod --json --non-interactive`
