@@ -20,9 +20,9 @@ without an `Authorization` header is rejected with 401; the proxy has nothing to
 fall back on, by design. Compromising the proxy host does not leak the key,
 because the key is never written to its disk or its env.
 
-Used by `backend/src/workers/blog/` (the AI blog pipeline) and the
+Used by `server/domains/d-content/src/generation/` (the AI blog pipeline) and the
 procedure-encyclopedia / landing-page copy generators, and — since the photo
-import («ثبت اطلاعات از روی عکس», `backend/src/ai-import/`) — for vision reads of
+import («ثبت اطلاعات از روی عکس», `server/domains/d-ai-import/`) — for vision reads of
 photographed clinic records: a background `POST /v1/responses` on `gpt-5-mini`
 (fallback `gpt-4.1`) carrying the page as `input_image` data URLs, kept under
 1.9 MB, then `DELETE /v1/responses/{id}` straight after the read. Those calls DO
@@ -40,8 +40,8 @@ backend ──▶ api.openai.com                                    (first, dire
 backend ──▶ ai.bookoracloud.ir (Cloudflare) ──▶ Deno relay ──▶ api.openai.com
 ```
 
-- **Direct first.** The VPS reaches `api.openai.com` again; the backend's
-  `common/http/openai-route.ts` sends every call there and re-sends it once
+- **Direct first.** The VPS reaches `api.openai.com` again; the server's
+  `OpenAiRoute` (`server/crates/bk-http/src/openai_route.rs`) sends every call there and re-sends it once
   through the relay only when it certainly never reached OpenAI.
 - **Cloudflare** (`cloudflare/worker.ts` + `wrangler.toml`, Worker `bookora-relay`,
   custom domain `ai.bookoracloud.ir`) runs this folder's Deno `handleRequest` —
@@ -200,8 +200,8 @@ with the text-to-speech model `PATIENT_CONTENT_TTS_MODEL` (default `gpt-4o-mini-
 through `POST /v1/audio/speech` — a JSON body, so its `model` is checked like any
 other. Until `ALLOWED_MODELS` admits it the relay answers 403 `model_not_allowed`
 and the console's «ساخت صدا» answers 503 `PATIENT_CONTENT_TTS_UNAVAILABLE`. Add it
-(the lists above already do) and redeploy the relay; check with
-`node backend/scripts/patient-tts-samples.mjs` against the relay URL.
+(the lists above already do) and redeploy the relay; check by generating one
+voice from the console against the relay URL.
 
 ### Test
 
@@ -280,7 +280,7 @@ development, and prefer Deno Deploy for production.
 
 ## How the backend uses it
 
-`backend/.env` (validated in `backend/src/config/env.schema.ts`):
+The API's `.env` (validated by `server/crates/bk-config`, schema `server/vocab/env-schema.json`):
 
 ```ini
 OPENAI_BASE_URL=https://ai.bookora.net/v1     # this proxy, INCLUDING /v1
@@ -299,7 +299,7 @@ use $2 input / $0.10 cached input / $10 output per million tokens at the existin
 deployment. Existing `.env` values override code defaults. Model capabilities
 and prices: [official model documentation](https://developers.openai.com/api/docs/models/gpt-6.1-sol).
 
-The backend's `HttpOpenAiClient` appends `/responses` (and `/responses/{id}`,
+The server's OpenAI client (`server/crates/bk-openai`) appends `/responses` (and `/responses/{id}`,
 `/responses/{id}/cancel`) to the base URL — which is why `OPENAI_BASE_URL` ends
 with `/v1`, matching the shape of the real `https://api.openai.com/v1`. Every call
 carries `Authorization: Bearer <key>` and `x-proxy-secret`.
@@ -423,7 +423,7 @@ test/worker.test.mjs          node:test suite for the Worker + Netlify builds
 `x-proxy-secret`. The key arrives in `Authorization` and goes upstream as OpenAI's
 `openai-insecure-api-key.<key>` subprotocol — never stored. `ALLOWED_MODELS` is checked
 against the `model` query parameter, so it must admit the assistant's model (`gpt-realtime*`).
-`REALTIME_MAX_SECONDS` (default 1800) caps one session. Used by `backend/src/voice/`
+`REALTIME_MAX_SECONDS` (default 1800) caps one session. Used by `server/crates/bk-voice/`
 (`docs/VOICE.md`). Only `deno/main.ts` implements this route.
 
 ## Telegram route
@@ -437,7 +437,7 @@ behind the same `x-proxy-secret` guard. Only `getMe`, `getChat`, `sendMessage`, 
 ## Zernio route (Instagram DMs and publishing)
 
 `<METHOD> /zernio/api/v1/<path>` forwards to `https://zernio.com/api/v1/<path>` (Instagram DMs and publishing,
-`backend/src/instagram/provider/zernio/`), behind the same `x-proxy-secret` guard. Only the
+`server/crates/bk-zernio/`), behind the same `x-proxy-secret` guard. Only the
 method + path pairs the backend calls are forwarded (`ZERNIO_PATHS` in `deno/main.ts`): profiles,
 the Instagram connect URL, accounts (list, disconnect), inbox conversations and messages (list,
 send), message attachments, the two comment replies, webhook settings and content retention, and
@@ -480,7 +480,7 @@ Only `deno/main.ts` implements this route — the Netlify and Worker variants do
 ## Web Push route (patient PWA notifications)
 
 `POST /webpush?endpoint=<urlencoded subscription endpoint>` forwards one Web Push request to the
-browser vendor's push service (`backend/src/patient-push/send/`, `PATIENT_PUSH_ROUTE=relay`, the
+browser vendor's push service (`server/crates/bk-webpush/`, `PATIENT_PUSH_ROUTE=relay`, the
 default), behind the same `x-proxy-secret` guard. The backend encrypts the payload (RFC 8291) and
 signs the VAPID header on the VPS; the relay only carries the finished request, byte for byte.
 
@@ -488,9 +488,9 @@ signs the VAPID header on the VPS; the relay only carries the finished request, 
   `WEBPUSH_HOSTS` in `deno/main.ts` — `fcm.googleapis.com`, `web.push.apple.com`,
   `updates.push.services.mozilla.com` — with no port (not even `:443`) and no user-info; anything
   else is 400 `invalid_endpoint` and never reaches upstream. The backend refuses any other host at
-  subscribe time with the same list (`PUSH_SERVICE_HOSTS` in `@bookora/shared`);
-  `backend/src/patient-push/send/push-hosts-parity.spec.ts` reads this file and fails when the two
-  differ — change both together.
+  subscribe time with the same list (`PUSH_SERVICE_HOSTS` in `@bookora/shared`,
+  mirrored by `PUSH_HOSTS` in `server/crates/bk-webpush/src/hosts.rs`); no test reads this file
+  since the Node parity spec retired, so change all of them together.
 - Only `authorization`, `content-encoding`, `content-type`, `crypto-key`, `encryption`, `ttl`,
   `urgency` and `topic` go upstream (no cookie, no forwarded-for, not the proxy secret).
 - `WEBPUSH_MAX_BODY_BYTES` (optional, default `8192`) caps the body, checked on the declared length
