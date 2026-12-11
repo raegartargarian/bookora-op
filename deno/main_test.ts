@@ -1930,7 +1930,7 @@ Deno.test("/fcm send needs Authorization and forwards only authorization + conte
 
 Deno.test("isFcmMessageBody admits the closed shape only", () => {
   assert(isFcmMessageBody(FCM_OK));
-    for (
+  for (
     const bad of [
       null,
       "x",
@@ -2242,6 +2242,9 @@ Deno.test("/fcm refuses a code on another category's channel", async () => {
         withShape("m1", "clinic_bell", "bk-messages"), // patient code on a staff-only channel
         withShape("b1", "clinic_bell", "bk-bookora"), // b1 is not a bell
         withShape("zz", "updates_v1", "bk-updates"),
+        withShape("p1", "offers_v1", "bk-club"), // a cycle code on the club channel
+        withShape("c3", "offers_v1", "bk-updates"),
+        withShape("o1", "updates_v1", "bk-updates"), // a club code on the cycle channel
       ]
     ) {
       assertEquals((await handleRequest(fcmSend(bad), env(FCM_ENV))).status, 400);

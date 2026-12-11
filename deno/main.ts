@@ -500,7 +500,10 @@ export const FCM_TITLE_MAX = 40;
 export const FCM_BODY_MAX = 160;
 export const FCM_OPAQUE_ID_LENGTH = 22;
 /** Lower case; matched as substrings of the lower-cased envelope. */
-export const FCM_BANNED_WORDS = ["cycle", "period", "partner", "pregnan", "ovulat", "fertil", "phase", "mood", "چرخه", "پریود", "همراه", "باردار", "تخمک", "بارور", "فاز"];
+export const FCM_BANNED_WORDS = [
+  "cycle", "period", "partner", "pregnan", "ovulat", "fertil", "phase", "mood",
+  "چرخه", "پریود", "همراه", "باردار", "تخمک", "بارور", "فاز",
+];
 const FCM_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const FCM_SEND_ORIGIN = "https://fcm.googleapis.com";
 const FCM_JWT_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -616,7 +619,7 @@ export function isFcmMessageBody(json: unknown): boolean {
   const k = d.k as string;
   const i = d.i as string;
   if (fcmCodeCategory(k) === undefined) return false;
-  if (i === undefined || i.length !== FCM_OPAQUE_ID_LENGTH || !/^[A-Za-z0-9_-]+$/.test(i)) {
+  if (i.length !== FCM_OPAQUE_ID_LENGTH || !/^[A-Za-z0-9_-]+$/.test(i)) {
     return false;
   }
   if (!fcmPairs(k, collapse, channel)) return false;
