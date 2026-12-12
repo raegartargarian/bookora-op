@@ -7,7 +7,7 @@
  * `globalThis.fetch` is stubbed so nothing ever leaves the machine; the stub
  * records the URL/method/headers/body the proxy would have sent upstream.
  */
-import { assert, assertEquals } from "jsr:@std/assert@^1.0.8";
+import { assert, assertEquals } from "jsr:@std/assert@^1.0.19";
 import {
   bearerKey,
   DEFAULT_TIMEOUT_MS,

@@ -920,7 +920,7 @@ async function relayTelegram(request: Request, url: URL, env: EnvSource): Promis
 /**
  * ── REALTIME (phone assistant) ───────────────────────────────────────────────
  *
- * The phone assistant (`backend/src/voice/`) streams a live call to the
+ * The phone assistant (`server/crates/bk-voice/`) streams a live call to the
  * Realtime API over ONE long-lived WebSocket:
  *
  *   GET /v1/realtime?model=<m>  (Upgrade: websocket)  ──▶  wss://api.openai.com/v1/realtime?model=<m>
