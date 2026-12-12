@@ -538,7 +538,7 @@ Two method + path pairs only (`FCM_PATHS` in `deno/main.ts`), behind the same `x
   `notification`, `android` and `data` are required; every leaf a string. `k` is a code from
   `FCM_APP_PUSH_CODES` (the exact list, not a pattern) and must sit on its own category's channel
   and collapse key; `i` is an opaque id of `FCM_OPAQUE_ID_LENGTH` characters. Banned words
-  (`FCM_BANNED_WORDS`) refuse the body. No topic, condition, `validate_only`, apns or webpush
+  (`FCM_BANNED_WORDS`) refuse the body of a cycle push only (a code whose category is `cycle`). No topic, condition, `validate_only`, apns or webpush
   block. `packages/shared/test/app-push-relay-parity.spec.ts` holds the relay's lists equal to
   `@bookora/shared/app-push` — change both together.
 - Any other method, path, project, a query string, a dot segment or an encoded slash is 404
