@@ -441,8 +441,14 @@ export const FCM_APP_PUSH_CODES: ReadonlyArray<readonly [string, string]> = [
   ["h2", "habits"],
   ["h3", "habits"],
   ["h4", "habits"],
+  ["h5", "habits"],
+  ["h6", "habits"],
   ["b1", "bookora"],
   ["s1", "bell"],
+  ["t1", "together"],
+  ["t2", "together"],
+  ["t3", "together"],
+  ["j1", "bookora"],
 ];
 /** [code, audience] for every audience a code may go to. */
 export const FCM_CODE_AUDIENCES: ReadonlyArray<readonly [string, string]> = [
@@ -471,9 +477,15 @@ export const FCM_CODE_AUDIENCES: ReadonlyArray<readonly [string, string]> = [
   ["h2", "PATIENT"],
   ["h3", "PATIENT"],
   ["h4", "PATIENT"],
+  ["h5", "PATIENT"],
+  ["h6", "PATIENT"],
   ["b1", "PATIENT"],
   ["b1", "STAFF"],
   ["s1", "STAFF"],
+  ["t1", "PATIENT"],
+  ["t2", "PATIENT"],
+  ["t3", "PATIENT"],
+  ["j1", "PATIENT"],
 ];
 /** [audience, category, Android channel]. */
 export const FCM_CHANNELS: ReadonlyArray<readonly [string, string, string]> = [
@@ -483,6 +495,7 @@ export const FCM_CHANNELS: ReadonlyArray<readonly [string, string, string]> = [
   ["PATIENT", "habits", "moments_v1"],
   ["PATIENT", "bookora", "bookora_v1"],
   ["PATIENT", "cycle", "updates_v1"],
+  ["PATIENT", "together", "together_v1"],
   ["STAFF", "bell", "clinic_bell"],
   ["STAFF", "bookora", "bookora_v1"],
 ];
@@ -495,6 +508,7 @@ export const FCM_COLLAPSE_KEYS: ReadonlyArray<readonly [string, string]> = [
   ["habits", "bk-habits"],
   ["bookora", "bk-bookora"],
   ["bell", "bk-bell"],
+  ["together", "bk-together"],
 ];
 export const FCM_TITLE_MAX = 40;
 export const FCM_BODY_MAX = 160;
