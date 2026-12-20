@@ -390,8 +390,9 @@ async function relayZernio(request: Request, url: URL, env: EnvSource): Promise<
  * `grant_type` + `assertion`) and the send call the closed message shape
  * (`isFcmMessageBody`: `token`, `notification` title/body of 1–40 / 1–160
  * characters, the Android collapse key and channel the code's category owns,
- * and `data` of exactly `k` (a known code) + `i` (a 22-character opaque id);
- * every block is required) — anything else is
+ * and `data` of exactly `k` (a known code) + `i` (a 22-character opaque id) —
+ * `l1`, a delivered Lunavia order, may add `type: "lunavia_purchase"` and its
+ * `orderNumber`, both or neither; every block is required) — anything else is
  * 400 `fcm_body_refused` before any upstream call, so nothing about a person's
  * cycle can ride this route. No key is stored here: the service account's
  * signed assertion and the access token travel from the backend, the latter in
@@ -413,6 +414,9 @@ export const FCM_PATHS: ReadonlyArray<
 ];
 export const FCM_MESSAGE_KEYS = ["token", "notification", "android", "data"];
 export const FCM_DATA_KEYS = ["k", "i"];
+/** `data` of an `l1` push that names its Lunavia order (bk-fcm's `LUNAVIA_PURCHASE_DATA_KEYS`). */
+export const FCM_LUNAVIA_PURCHASE_DATA_KEYS = ["k", "i", "type", "orderNumber"];
+const FCM_LUNAVIA_ORDER_NUMBER = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 const FCM_NOTIFICATION_KEYS = ["title", "body"];
 const FCM_ANDROID_KEYS = ["collapse_key", "notification"];
 export const FCM_APP_PUSH_CODES: ReadonlyArray<readonly [string, string]> = [
@@ -449,6 +453,7 @@ export const FCM_APP_PUSH_CODES: ReadonlyArray<readonly [string, string]> = [
   ["t2", "together"],
   ["t3", "together"],
   ["j1", "bookora"],
+  ["l1", "bookora"],
 ];
 /** [code, audience] for every audience a code may go to. */
 export const FCM_CODE_AUDIENCES: ReadonlyArray<readonly [string, string]> = [
@@ -486,6 +491,7 @@ export const FCM_CODE_AUDIENCES: ReadonlyArray<readonly [string, string]> = [
   ["t2", "PATIENT"],
   ["t3", "PATIENT"],
   ["j1", "PATIENT"],
+  ["l1", "PATIENT"],
 ];
 /** [audience, category, Android channel]. */
 export const FCM_CHANNELS: ReadonlyArray<readonly [string, string, string]> = [
@@ -628,8 +634,13 @@ export function isFcmMessageBody(json: unknown): boolean {
   const channel = an.channel_id;
   if (typeof channel !== "string" || !FCM_CHANNELS.some(([, , ch]) => ch === channel)) return false;
   const d = message.data;
-  if (!isPlainObject(d) || Object.keys(d).length !== FCM_DATA_KEYS.length) return false;
-  if (!onlyKeys(d, FCM_DATA_KEYS) || !stringLeaves(d)) return false;
+  if (!isPlainObject(d) || !stringLeaves(d)) return false;
+  const plain = Object.keys(d).length === FCM_DATA_KEYS.length && onlyKeys(d, FCM_DATA_KEYS);
+  const lunavia = d.k === "l1" &&
+    Object.keys(d).length === FCM_LUNAVIA_PURCHASE_DATA_KEYS.length &&
+    onlyKeys(d, FCM_LUNAVIA_PURCHASE_DATA_KEYS) && d.type === "lunavia_purchase" &&
+    typeof d.orderNumber === "string" && FCM_LUNAVIA_ORDER_NUMBER.test(d.orderNumber);
+  if (!plain && !lunavia) return false;
   const k = d.k as string;
   const i = d.i as string;
   if (fcmCodeCategory(k) === undefined) return false;

@@ -1966,6 +1966,32 @@ Deno.test("isFcmMessageBody admits the closed shape only", () => {
   }
 });
 
+Deno.test("isFcmMessageBody lets l1 alone name its Lunavia order", () => {
+  const l1 = (data: Record<string, unknown>) => {
+    const m = structuredClone(FCM_OK.message) as Record<string, unknown>;
+    m.android = { collapse_key: "bk-bookora", notification: { channel_id: "bookora_v1" } };
+    m.data = data;
+    return { message: m };
+  };
+  const ok = { k: "l1", i: FCM_ID, type: "lunavia_purchase", orderNumber: "LV-100245" };
+  assert(isFcmMessageBody(l1({ k: "l1", i: FCM_ID })));
+  assert(isFcmMessageBody(l1(ok)));
+  for (
+    const bad of [
+      { ...ok, type: "shelf" },
+      { ...ok, orderNumber: "LV 1; x" },
+      { ...ok, orderNumber: "" },
+      { ...ok, orderNumber: 7 },
+      { k: "l1", i: FCM_ID, type: "lunavia_purchase" },
+      { k: "l1", i: FCM_ID, orderNumber: "LV-1" },
+      { ...ok, extra: "x" },
+      { ...ok, k: "j1" },
+    ]
+  ) {
+    assertEquals(isFcmMessageBody(l1(bad)), false, JSON.stringify(bad));
+  }
+});
+
 Deno.test("/fcm refuses a message with a key outside the closed list", async () => {
   const stub = stubFetch(() => new Response("{}", { status: 200 }));
   const ok = FCM_OK;
