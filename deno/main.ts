@@ -454,9 +454,9 @@ export const FCM_APP_PUSH_CODES: ReadonlyArray<readonly [string, string]> = [
   ["t2", "together"],
   ["t3", "together"],
   ["j1", "bookora"],
-  ["l1", "bookora"],
   ["d1", "messages"],
   ["d2", "messages"],
+  ["l1", "bookora"],
 ];
 /** [code, audience] for every audience a code may go to. */
 export const FCM_CODE_AUDIENCES: ReadonlyArray<readonly [string, string]> = [
@@ -495,9 +495,9 @@ export const FCM_CODE_AUDIENCES: ReadonlyArray<readonly [string, string]> = [
   ["t2", "PATIENT"],
   ["t3", "PATIENT"],
   ["j1", "PATIENT"],
-  ["l1", "PATIENT"],
   ["d1", "PATIENT"],
   ["d2", "PATIENT"],
+  ["l1", "PATIENT"],
 ];
 /** [audience, category, Android channel]. */
 export const FCM_CHANNELS: ReadonlyArray<readonly [string, string, string]> = [
