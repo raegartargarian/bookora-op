@@ -1966,6 +1966,19 @@ Deno.test("isFcmMessageBody admits the closed shape only", () => {
   }
 });
 
+Deno.test("isFcmMessageBody admits the garden's h1 and h3 and refuses the retired h2", () => {
+  const habits = (k: string) => ({
+    message: {
+      ...FCM_OK.message,
+      android: { collapse_key: "bk-habits", notification: { channel_id: "moments_v1" } },
+      data: { k, i: FCM_ID },
+    },
+  });
+  assert(isFcmMessageBody(habits("h1")));
+  assert(isFcmMessageBody(habits("h3")));
+  assertEquals(isFcmMessageBody(habits("h2")), false);
+});
+
 Deno.test("isFcmMessageBody lets l1 alone name its Lunavia order", () => {
   const l1 = (data: Record<string, unknown>) => {
     const m = structuredClone(FCM_OK.message) as Record<string, unknown>;
